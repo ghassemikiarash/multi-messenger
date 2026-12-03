@@ -57,7 +57,7 @@ contextBridge.exposeInMainWorld('api', {
   walletGetState: (instanceId) => ipcRenderer.invoke('wallet-get-state', instanceId),
   walletImportKey: (instanceId, pk) => ipcRenderer.invoke('wallet-import-key', { instanceId, pk }),
   walletRemove: (instanceId) => ipcRenderer.invoke('wallet-remove', instanceId),
-  walletRevealKey: (instanceId) => ipcRenderer.invoke('wallet-reveal-key', instanceId),
+  walletRevealKey: (instanceId, password) => ipcRenderer.invoke('wallet-reveal-key', { instanceId, password }),
   walletSetChain: (instanceId, chainId) => ipcRenderer.invoke('wallet-set-chain', { instanceId, chainId }),
   walletSetAutoSign: (instanceId, chainId, value) => ipcRenderer.invoke('wallet-set-autosign', { instanceId, chainId, value }),
   walletSetGasCap: (instanceId, gwei) => ipcRenderer.invoke('wallet-set-gascap', { instanceId, gwei }),

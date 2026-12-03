@@ -10,16 +10,32 @@ const BUILTIN_NETWORKS = [
   { chainId: 42161, name: 'Arbitrum One', rpc: 'https://arb1.arbitrum.io/rpc', symbol: 'ETH', testnet: false, explorer: 'https://arbiscan.io' },
   { chainId: 10, name: 'Optimism', rpc: 'https://mainnet.optimism.io', symbol: 'ETH', testnet: false, explorer: 'https://optimistic.etherscan.io' },
   { chainId: 8453, name: 'Base', rpc: 'https://mainnet.base.org', symbol: 'ETH', testnet: false, explorer: 'https://basescan.org' },
-  { chainId: 11155111, name: 'Sepolia (تست‌نت)', rpc: 'https://rpc.sepolia.org', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.etherscan.io' },
-  { chainId: 97, name: 'BSC Testnet (تست‌نت)', rpc: 'https://data-seed-prebsc-1-s1.binance.org:8545', symbol: 'tBNB', testnet: true, explorer: 'https://testnet.bscscan.com' },
-  { chainId: 80002, name: 'Polygon Amoy (تست‌نت)', rpc: 'https://rpc-amoy.polygon.technology', symbol: 'MATIC', testnet: true, explorer: 'https://amoy.polygonscan.com' },
+  { chainId: 11155111, name: 'Sepolia (Testnet)', rpc: 'https://rpc.sepolia.org', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.etherscan.io' },
+  { chainId: 97, name: 'BSC Testnet (Testnet)', rpc: 'https://data-seed-prebsc-1-s1.binance.org:8545', symbol: 'tBNB', testnet: true, explorer: 'https://testnet.bscscan.com' },
+  { chainId: 80002, name: 'Polygon Amoy (Testnet)', rpc: 'https://rpc-amoy.polygon.technology', symbol: 'MATIC', testnet: true, explorer: 'https://amoy.polygonscan.com' },
 ];
 
-function providerError(code, message) { const e = new Error(message); e.code = code; return e; }
+function providerError(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  return e;
+}
+
+function isSafeRpcUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
 
 const pendingConfirms = {};
 function resolveConfirm(id, approved) {
-  if (pendingConfirms[id]) { pendingConfirms[id](approved); delete pendingConfirms[id]; }
+  if (pendingConfirms[id]) {
+    pendingConfirms[id](approved);
+    delete pendingConfirms[id];
+  }
 }
 
 function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broadcastToPages }) {
@@ -41,7 +57,9 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       };
     } catch { /* keep defaults */ }
   }
-  function saveSettings() { try { fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2)); } catch {} }
+  function saveSettings() {
+    try { fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2)); } catch {}
+  }
 
   function loadKey() {
     try {
@@ -58,7 +76,7 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
   function getProvider(chainId) {
     if (providersCache[chainId]) return providersCache[chainId];
     const net = getNetwork(chainId);
-    if (!net) throw providerError(4902, 'شبکه ناشناخته');
+    if (!net) throw providerError(4902, 'Unknown network');
     const p = new ethers.JsonRpcProvider(net.rpc, chainId);
     providersCache[chainId] = p;
     return p;
@@ -66,14 +84,15 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
 
   function importPrivateKey(pk) {
     const clean = String(pk || '').trim();
-    const w = new ethers.Wallet(clean); // throws on invalid key
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('رمزنگاری امن سیستم در دسترس نیست، نمی‌توان کلید را ذخیره کرد');
+    const w = new ethers.Wallet(clean);
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('System secure encryption is unavailable; cannot save key');
     const enc = safeStorage.encryptString(clean);
     fs.writeFileSync(keyPath, enc);
     signer = w;
     broadcastToPages('accountsChanged', [w.address]);
     return w.address;
   }
+
   function removeWallet() {
     try { fs.unlinkSync(keyPath); } catch {}
     signer = null;
@@ -81,6 +100,7 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     saveSettings();
     broadcastToPages('accountsChanged', []);
   }
+
   function revealPrivateKey() {
     if (!fs.existsSync(keyPath) || !safeStorage.isEncryptionAvailable()) return null;
     try { return safeStorage.decryptString(fs.readFileSync(keyPath)); } catch { return null; }
@@ -91,15 +111,28 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       const id = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
       pendingConfirms[id] = resolve;
       const mw = getMainWindow();
-      if (mw && !mw.isDestroyed()) mw.webContents.send('wallet-confirm-request', { id, instanceId, profileLabel: getLabel ? getLabel() : instanceId, ...payload });
-      else resolve(false);
+      if (mw && !mw.isDestroyed()) {
+        mw.webContents.send('wallet-confirm-request', {
+          id,
+          instanceId,
+          profileLabel: getLabel ? getLabel() : instanceId,
+          ...payload,
+        });
+      } else {
+        delete pendingConfirms[id];
+        resolve(false);
+      }
     });
   }
 
   const activityPath = path.join(userDataPath, 'wallet-activity.json');
   let activity = [];
-  try { const a = JSON.parse(fs.readFileSync(activityPath, 'utf-8')); if (Array.isArray(a)) activity = a.slice(-200); } catch {}
+  try {
+    const a = JSON.parse(fs.readFileSync(activityPath, 'utf-8'));
+    if (Array.isArray(a)) activity = a.slice(-200);
+  } catch {}
   const trunc = (m) => String(m || '').slice(0, 300);
+
   function logActivity(entry) {
     const e = { id: Date.now() + '-' + Math.random().toString(36).slice(2, 6), ts: Date.now(), ...entry };
     activity.push(e);
@@ -109,18 +142,41 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     if (mw && !mw.isDestroyed()) mw.webContents.send('wallet-activity', { instanceId, entry: e });
     return e;
   }
+
   function failLog(err, entry) {
-    logActivity({ status: err.code === 4001 ? 'rejected' : (err.blocked ? 'blocked' : 'error'), ...entry, message: trunc(err.shortMessage || err.message) });
+    logActivity({
+      status: err.code === 4001 ? 'rejected' : (err.blocked ? 'blocked' : 'error'),
+      ...entry,
+      message: trunc(err.shortMessage || err.message),
+    });
     err._logged = true;
     return err;
   }
-  const KIND = { eth_requestAccounts: 'connect', wallet_switchEthereumChain: 'switch-chain', wallet_addEthereumChain: 'add-chain', eth_sendTransaction: 'tx', personal_sign: 'sign', eth_signTypedData_v4: 'sign-typed' };
-  const fmtValue = (v, net) => { try { return ethers.formatEther(BigInt(v || '0x0')) + ' ' + (net ? net.symbol : ''); } catch { return ''; } };
+
+  const KIND = {
+    eth_requestAccounts: 'connect',
+    wallet_switchEthereumChain: 'switch-chain',
+    wallet_addEthereumChain: 'add-chain',
+    eth_sendTransaction: 'tx',
+    personal_sign: 'sign',
+    eth_signTypedData_v4: 'sign-typed',
+  };
+  const fmtValue = (v, net) => {
+    try { return ethers.formatEther(BigInt(v || '0x0')) + ' ' + (net ? net.symbol : ''); } catch { return ''; }
+  };
 
   async function handleRequest(req) {
     try { return await handleRequestInner(req); }
     catch (err) {
-      if (!err._logged) logActivity({ kind: KIND[req.method] || 'rpc', method: req.method, status: err.code === 4001 ? 'rejected' : 'error', origin: req.origin, message: trunc(err.shortMessage || err.message) });
+      if (!err._logged) {
+        logActivity({
+          kind: KIND[req.method] || 'rpc',
+          method: req.method,
+          status: err.code === 4001 ? 'rejected' : 'error',
+          origin: req.origin,
+          message: trunc(err.shortMessage || err.message),
+        });
+      }
       throw err;
     }
   }
@@ -132,41 +188,56 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       case 'net_version': return String(settings.chainId);
       case 'eth_accounts': return signer && settings.approvedOrigins.includes(origin) ? [signer.address] : [];
       case 'eth_requestAccounts': {
-        if (!signer) throw providerError(4100, 'هیچ ولتی وصل نیست — از تنظیمات، کلید خصوصی وارد کنید');
+        if (!signer) throw providerError(4100, 'No wallet connected — import a private key in wallet settings');
         if (!settings.approvedOrigins.includes(origin)) {
           const ok = await openConfirm({ kind: 'connect', origin });
-          if (!ok) throw failLog(providerError(4001, 'کاربر درخواست اتصال را رد کرد'), { kind: 'connect', origin });
-          settings.approvedOrigins.push(origin); saveSettings();
+          if (!ok) throw failLog(providerError(4001, 'User rejected connection request'), { kind: 'connect', origin });
+          settings.approvedOrigins.push(origin);
+          saveSettings();
           logActivity({ kind: 'connect', status: 'ok', origin });
         }
         return [signer.address];
       }
       case 'wallet_switchEthereumChain': {
-        const chainId = parseInt(params[0].chainId, 16);
-        if (!getNetwork(chainId)) throw providerError(4902, 'این شبکه هنوز اضافه نشده');
-        settings.chainId = chainId; saveSettings();
+        const chainId = parseInt(params[0] && params[0].chainId, 16);
+        if (!Number.isFinite(chainId) || !getNetwork(chainId)) throw providerError(4902, 'This network has not been added yet');
+        settings.chainId = chainId;
+        saveSettings();
         broadcastToPages('chainChanged', '0x' + chainId.toString(16));
         logActivity({ kind: 'switch-chain', status: 'ok', origin, netName: (getNetwork(chainId) || {}).name || String(chainId) });
         return null;
       }
       case 'wallet_addEthereumChain': {
-        const p = params[0];
+        const p = params[0] || {};
         const chainId = parseInt(p.chainId, 16);
+        if (!Number.isFinite(chainId)) throw providerError(-32602, 'Invalid chainId');
         if (!getNetwork(chainId)) {
-          settings.networks.push({ chainId, name: p.chainName || ('Chain ' + chainId), rpc: (p.rpcUrls || [])[0], symbol: (p.nativeCurrency && p.nativeCurrency.symbol) || 'ETH', testnet: false, explorer: (p.blockExplorerUrls || [])[0] || '' });
+          const rpc = (p.rpcUrls || []).find((u) => isSafeRpcUrl(u));
+          if (!rpc) throw providerError(-32602, 'No valid HTTP/HTTPS RPC URL provided');
+          const explorer = (p.blockExplorerUrls || []).find((u) => isSafeRpcUrl(u)) || '';
+          settings.networks.push({
+            chainId,
+            name: String(p.chainName || ('Chain ' + chainId)).slice(0, 60),
+            rpc,
+            symbol: String((p.nativeCurrency && p.nativeCurrency.symbol) || 'ETH').slice(0, 12),
+            testnet: false,
+            explorer,
+          });
           saveSettings();
         }
-        settings.chainId = chainId; saveSettings();
+        settings.chainId = chainId;
+        saveSettings();
         broadcastToPages('chainChanged', '0x' + chainId.toString(16));
         logActivity({ kind: 'add-chain', status: 'ok', origin, netName: (getNetwork(chainId) || {}).name || String(chainId) });
         return null;
       }
       case 'eth_sendTransaction': {
-        if (!signer) throw providerError(4100, 'هیچ ولتی وصل نیست');
-        const tx = params[0];
+        if (!signer) throw providerError(4100, 'No wallet connected');
+        const tx = params[0] || {};
         const chainId = settings.chainId;
         const net = getNetwork(chainId);
-        const base = { kind: 'tx', origin, chainId, netName: net ? net.name : String(chainId), to: tx.to || '', value: fmtValue(tx.value, net) };
+        const valueFormatted = fmtValue(tx.value, net);
+        const base = { kind: 'tx', origin, chainId, netName: net ? net.name : String(chainId), to: tx.to || '', value: valueFormatted };
         let auto = false;
         try {
           const provider = getProvider(chainId);
@@ -177,12 +248,33 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
           const cap = settings.gasCapGwei;
           const overCap = !!cap && gasPriceGwei > cap;
           auto = !!settings.autoSign[chainId];
-          if (auto && overCap) { const e = providerError(-32000, 'قیمت گس فعلی (' + gasPriceGwei.toFixed(1) + ' gwei) بالاتر از سقفی است که تعیین کرده‌اید — تراکنش ارسال نشد'); e.blocked = true; throw e; }
-          if (!auto) {
-            const approved = await openConfirm({ kind: 'tx', origin, chainId, netName: base.netName, symbol: net ? net.symbol : '', to: tx.to, valueWei: tx.value || '0x0', data: tx.data || '0x', gasPriceGwei: gasPriceGwei.toFixed(2), overCap });
-            if (!approved) throw providerError(4001, 'کاربر تراکنش را رد کرد');
+          if (auto && overCap) {
+            const e = providerError(-32000, 'Current gas price (' + gasPriceGwei.toFixed(1) + ' gwei) exceeds your configured cap — transaction blocked');
+            e.blocked = true;
+            throw e;
           }
-          const sent = await connected.sendTransaction({ to: tx.to, value: tx.value ? BigInt(tx.value) : 0n, data: tx.data || '0x', gasLimit: tx.gas ? BigInt(tx.gas) : undefined });
+          if (!auto) {
+            const approved = await openConfirm({
+              kind: 'tx',
+              origin,
+              chainId,
+              netName: base.netName,
+              symbol: net ? net.symbol : '',
+              to: tx.to || '',
+              valueFormatted,
+              valueWei: tx.value || '0x0',
+              data: tx.data || '0x',
+              gasPriceGwei: gasPriceGwei.toFixed(2),
+              overCap,
+            });
+            if (!approved) throw providerError(4001, 'User rejected transaction');
+          }
+          const sent = await connected.sendTransaction({
+            to: tx.to,
+            value: tx.value ? BigInt(tx.value) : 0n,
+            data: tx.data || '0x',
+            gasLimit: tx.gas ? BigInt(tx.gas) : undefined,
+          });
           logActivity({ ...base, auto, status: 'ok', hash: sent.hash, gasGwei: gasPriceGwei.toFixed(2) });
           return sent.hash;
         } catch (err) {
@@ -191,17 +283,23 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
         }
       }
       case 'personal_sign': {
-        if (!signer) throw providerError(4100, 'هیچ ولتی وصل نیست');
+        if (!signer) throw providerError(4100, 'No wallet connected');
         const auto = !!settings.autoSign[settings.chainId];
-        if (!auto) { const ok = await openConfirm({ kind: 'sign', origin, message: params[0] }); if (!ok) throw failLog(providerError(4001, 'رد شد'), { kind: 'sign', origin, auto }); }
+        if (!auto) {
+          const ok = await openConfirm({ kind: 'sign', origin, message: params[0] });
+          if (!ok) throw failLog(providerError(4001, 'Rejected'), { kind: 'sign', origin, auto });
+        }
         const sig = await signer.signMessage(ethers.isBytesLike(params[0]) ? ethers.getBytes(params[0]) : params[0]);
         logActivity({ kind: 'sign', status: 'ok', auto, origin });
         return sig;
       }
       case 'eth_signTypedData_v4': {
-        if (!signer) throw providerError(4100, 'هیچ ولتی وصل نیست');
+        if (!signer) throw providerError(4100, 'No wallet connected');
         const auto = !!settings.autoSign[settings.chainId];
-        if (!auto) { const ok = await openConfirm({ kind: 'sign-typed', origin }); if (!ok) throw failLog(providerError(4001, 'رد شد'), { kind: 'sign-typed', origin, auto }); }
+        if (!auto) {
+          const ok = await openConfirm({ kind: 'sign-typed', origin });
+          if (!ok) throw failLog(providerError(4001, 'Rejected'), { kind: 'sign-typed', origin, auto });
+        }
         const typed = JSON.parse(params[1]);
         const types = { ...typed.types };
         delete types.EIP712Domain;

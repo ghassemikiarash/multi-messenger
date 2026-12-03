@@ -1,6 +1,16 @@
 const $ = (id) => document.getElementById(id);
 let ui = { instances: [], folders: [], order: [], catalog: [], version: '', activeId: null, settings: {}, lockEnabled: false };
 let selectedAppId = null;
+let activeWalletConfirmId = null;
+
+function esc(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function hideView() { window.api.setOverlay(true); }
 function showView() {
@@ -17,6 +27,11 @@ function openModal(html) {
   $('modal').classList.remove('hidden');
 }
 function closeModal() {
+  if (activeWalletConfirmId) {
+    const id = activeWalletConfirmId;
+    activeWalletConfirmId = null;
+    window.api.walletConfirmResponse(id, false);
+  }
   $('modal').classList.add('hidden');
   showView();
 }
@@ -35,10 +50,11 @@ function closeDrawer() {
 if ($('drawerClose')) $('drawerClose').onclick = closeDrawer;
 
 function askName(title, value, onOk) {
-  openModal('<h3>' + title + '</h3><input id="nameInp" /><button class="primary" id="nameOk">ذخیره</button><button class="ghost" id="nameNo">انصراف</button>');
+  openModal('<h3>' + esc(title) + '</h3><input id="nameInp" /><button class="primary" id="nameOk">Save</button><button class="ghost" id="nameNo">Cancel</button>');
   $('nameInp').value = value || '';
   $('nameOk').onclick = () => { const v = $('nameInp').value.trim(); closeModal(); if (v) onOk(v); };
   $('nameNo').onclick = closeModal;
+  $('nameInp').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('nameOk').click(); });
   setTimeout(() => $('nameInp').focus(), 50);
 }
 
@@ -72,7 +88,7 @@ function renderSidebar() {
     btn.className = 'service-btn' + (inst.instanceId === ui.activeId ? ' active' : '');
     btn.style.background = inst.color || '#7c5cff';
     btn.title = inst.label;
-    btn.innerHTML = typeof iconSvg === 'function' ? iconSvg(inst.appId) : inst.label[0];
+    btn.innerHTML = typeof iconSvg === 'function' ? iconSvg(inst.appId) : esc(inst.label[0] || '?');
     if ((inst.tabs || []).some((t) => !t.muted && ui.audio && ui.audio[inst.instanceId + '::' + t.id])) {
       const dot = document.createElement('span'); dot.className = 'audio-dot'; dot.textContent = '\uD83D\uDD0A'; btn.appendChild(dot);
     }
@@ -103,8 +119,8 @@ function renderSidebar() {
 
 function renderAddDrawer() {
   selectedAppId = null;
-  const apps = (ui.catalog || []).map((a) => '<div class="app-choice" data-id="' + a.appId + '" style="background:' + a.color + '">' + (typeof iconSvg === 'function' ? iconSvg(a.appId) : '') + a.name + '</div>').join('');
-  openDrawer('افزودن', '<div class="app-grid">' + apps + '</div><input id="newLabel" placeholder="نام نمایشی" /><input id="customUrl" placeholder="https://" dir="ltr" /><button class="primary" id="doAdd">افزودن</button><button class="ghost" id="doFolder" style="width:100%;margin-top:8px">پوشه جدید</button>');
+  const apps = (ui.catalog || []).map((a) => '<div class="app-choice" data-id="' + esc(a.appId) + '" style="background:' + esc(a.color) + '">' + (typeof iconSvg === 'function' ? iconSvg(a.appId) : '') + esc(a.name) + '</div>').join('');
+  openDrawer('Add Account', '<div class="app-grid">' + apps + '</div><input id="newLabel" placeholder="Display name" /><input id="customUrl" placeholder="https://" dir="ltr" /><button class="primary" id="doAdd">Add</button><button class="ghost" id="doFolder" style="width:100%;margin-top:8px">New Folder</button>');
   document.querySelectorAll('.app-choice').forEach((el) => {
     el.onclick = () => {
       document.querySelectorAll('.app-choice').forEach((x) => x.classList.remove('selected'));
@@ -119,44 +135,72 @@ function renderAddDrawer() {
     else if (selectedAppId) window.api.addInstance({ appId: selectedAppId, label });
     closeDrawer();
   };
-  $('doFolder').onclick = () => askName('نام پوشه', '', (n) => window.api.createFolder(n));
+  $('doFolder').onclick = () => askName('Folder name', '', (n) => window.api.createFolder(n));
 }
 
 function renderSettings(tab) {
   tab = tab || 'gen';
   const s = ui.settings || {};
-  const gen = '<p>نسخه نصب‌شده: <b>' + (ui.version || '') + '</b></p><label>زبان</label><select id="langSel"><option value="fa">فارسی</option><option value="en">English</option><option value="ar">العربیة</option><option value="tr">Türkçe</option><option value="zh">中文</option></select><label><input id="notif" type="checkbox"/> اعلان‌ها</label><button class="primary" id="chkUp">بررسی بروزرسانی</button><p id="upMsg" class="muted"></p>';
-  const lock = '<h3>رمز و قفل</h3><input id="curPass" type="password" placeholder="رمز فعلی" /><input id="newPass" type="password" placeholder="رمز جدید" /><button class="primary" id="savePass">ذخیره رمز</button><button class="ghost" id="offPass" style="width:100%;margin-top:8px">خاموش کردن قفل</button><button class="primary" id="lockNow" style="margin-top:8px">قفل کردن صفحه</button><h3>قفل خودکار</h3><select id="autoLock"><option value="0">خاموش</option><option value="1">1 دقیقه</option><option value="10">10 دقیقه</option><option value="30">30 دقیقه</option><option value="60">1 ساعت</option><option value="360">6 ساعت</option></select>';
-  const help = '<p><b>کیارش قاسمی</b></p><p><a href="#" id="linkX">X</a> · <a href="#" id="linkGh">GitHub</a></p><div class="donate" id="donate">0x2D95679d9354902018af1C51A60633394aAf094E</div><button class="primary" id="copyDonate">کپی آدرس دونیت</button>';
+  const gen =
+    '<p>Installed version: <b>' + esc(ui.version || '') + '</b></p>' +
+    '<label>Sleep inactive tabs</label>' +
+    '<select id="autoSleep">' +
+    '<option value="0">Never</option>' +
+    '<option value="10">10 minutes</option>' +
+    '<option value="20">20 minutes</option>' +
+    '<option value="60">1 hour</option>' +
+    '</select>' +
+    '<label style="margin-top:10px;display:flex;align-items:center;gap:8px"><input id="notif" type="checkbox" style="width:auto;margin:0"/> Enable web notifications</label>' +
+    '<button class="primary" id="chkUp" style="margin-top:12px">Check for updates</button>' +
+    '<p id="upMsg" class="muted"></p>';
+  const lock =
+    '<h3>Password &amp; Lock</h3>' +
+    '<input id="curPass" type="password" placeholder="Current password" />' +
+    '<input id="newPass" type="password" placeholder="New password (min 4 chars)" />' +
+    '<button class="primary" id="savePass">Save password</button>' +
+    '<button class="ghost" id="offPass" style="width:100%;margin-top:8px">Disable lock</button>' +
+    '<button class="primary" id="lockNow" style="margin-top:8px">Lock now</button>' +
+    '<h3>Auto-lock</h3>' +
+    '<select id="autoLock"><option value="0">Off</option><option value="1">1 minute</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="360">6 hours</option></select>';
+  const help =
+    '<p><b>Kiarash Ghassemi</b></p>' +
+    '<p><a href="#" id="linkX">X</a> &middot; <a href="#" id="linkGh">GitHub</a></p>' +
+    '<div class="donate" id="donate">0x2D95679d9354902018af1C51A60633394aAf094E</div>' +
+    '<button class="primary" id="copyDonate">Copy donate address</button>';
   const body = tab === 'lock' ? lock : tab === 'help' ? help : gen;
-  openModal('<div class="tabs"><button data-tab="gen">تنظیمات</button><button data-tab="lock">قفل</button><button data-tab="help">راهنما</button></div><div>' + body + '</div><button class="ghost" id="closeSet">بستن</button>');
+  openModal('<div class="tabs"><button data-tab="gen">Settings</button><button data-tab="lock">Lock</button><button data-tab="help">About</button></div><div>' + body + '</div><button class="ghost" id="closeSet">Close</button>');
   document.querySelectorAll('.tabs button').forEach((b) => {
     if (b.dataset.tab === tab) b.classList.add('on');
     b.onclick = () => renderSettings(b.dataset.tab);
   });
   $('closeSet').onclick = closeModal;
   if (tab === 'gen') {
-    $('langSel').value = (s.language || 'fa');
+    $('autoSleep').value = String(typeof s.autoSleepMinutes === 'number' ? s.autoSleepMinutes : 20);
     $('notif').checked = s.notifications !== false;
-    $('langSel').onchange = () => window.api.saveSettings({ ...s, language: $('langSel').value });
+    $('autoSleep').onchange = () => window.api.saveSettings({ ...s, autoSleepMinutes: Number($('autoSleep').value) });
     $('notif').onchange = () => window.api.saveSettings({ ...s, notifications: $('notif').checked });
     $('chkUp').onclick = async () => {
+      $('upMsg').textContent = 'Checking...';
       const r = await window.api.checkUpdate();
-      $('upMsg').textContent = (!r.ok || !r.available) ? ('آخرین نسخه نصب است (' + ((r && r.current) || ui.version) + ')') : ('نسخه جدید ' + r.latest);
-      if (r && r.available) await window.api.downloadUpdate(r.url);
+      if (!r || !r.ok || !r.available) {
+        $('upMsg').textContent = 'You are on the latest version (' + ((r && r.current) || ui.version) + ')';
+      } else {
+        $('upMsg').textContent = 'New version ' + r.latest + ' is available!';
+        await window.api.downloadUpdate(r.url);
+      }
     };
   }
   if (tab === 'lock') {
     $('autoLock').value = String(s.autoLockMinutes || 0);
     $('autoLock').onchange = () => window.api.saveSettings({ ...s, autoLockMinutes: Number($('autoLock').value) });
-    $('savePass').onclick = async () => { const r = await window.api.setPassword($('curPass').value, $('newPass').value); alert(r.ok ? 'رمز ذخیره شد' : r.error); };
-    $('offPass').onclick = async () => { const r = await window.api.disablePassword($('curPass').value); alert(r.ok ? 'قفل خاموش شد' : r.error); };
+    $('savePass').onclick = async () => { const r = await window.api.setPassword($('curPass').value, $('newPass').value); alert(r.ok ? 'Password saved' : r.error); };
+    $('offPass').onclick = async () => { const r = await window.api.disablePassword($('curPass').value); alert(r.ok ? 'Lock disabled' : r.error); };
     $('lockNow').onclick = () => { closeModal(); window.api.lockNow(); };
   }
   if (tab === 'help') {
     $('linkX').onclick = (e) => { e.preventDefault(); window.api.openExternal('https://x.com/GhassemiKiarash'); };
     $('linkGh').onclick = (e) => { e.preventDefault(); window.api.openExternal('https://github.com/ghassemikiarash'); };
-    $('copyDonate').onclick = async () => { await navigator.clipboard.writeText($('donate').textContent.trim()); $('copyDonate').textContent = 'کپی شد'; };
+    $('copyDonate').onclick = async () => { await navigator.clipboard.writeText($('donate').textContent.trim()); $('copyDonate').textContent = 'Copied'; };
   }
 }
 
@@ -174,13 +218,13 @@ function renderTabStrip() {
     chip.className = 'tab-chip' + (t.id === inst.activeTabId ? ' active' : '');
     const titleEl = document.createElement('span');
     titleEl.className = 't-title';
-    titleEl.textContent = t.title || t.url || 'برگه';
+    titleEl.textContent = t.title || t.url || 'Tab';
     const audible = !!(ui.audio && ui.audio[inst.instanceId + '::' + t.id]);
     if (t.muted || audible) {
       const au = document.createElement('span');
       au.className = 't-audio' + (t.muted ? ' muted' : '');
       au.textContent = t.muted ? '\uD83D\uDD07' : '\uD83D\uDD0A';
-      au.title = t.muted ? 'فعال‌سازی صدای این برگه' : 'بی‌صدا کردن این برگه';
+      au.title = t.muted ? 'Unmute this tab' : 'Mute this tab';
       au.onclick = (e) => { e.stopPropagation(); window.api.toggleMute(inst.instanceId, t.id); };
       chip.appendChild(au);
     }
@@ -198,7 +242,7 @@ function renderTabStrip() {
   const addBtn = document.createElement('button');
   addBtn.className = 'tab-new';
   addBtn.textContent = '+';
-  addBtn.title = 'برگه جدید';
+  addBtn.title = 'New Tab';
   addBtn.onclick = () => window.api.newTab(inst.instanceId);
   strip.appendChild(addBtn);
 }
@@ -246,13 +290,29 @@ function renderWalletPopupBody(inst, st) {
   const popup = $('walletPopup');
   let body;
   if (!st.address) {
-    body = '<h4>ولت این پروفایل</h4><p class="muted" style="font-size:11px;margin-top:0">' + (inst.label || '') + '</p><label>کلید خصوصی</label><input id="wpPk" type="password" placeholder="0x..." /><button class="primary" id="wpImport">وارد کردن کلید</button><p id="wpErr" class="error"></p><p class="muted" style="font-size:11px">⚠️ کلید فقط برای همین پروفایل، رمزنگاری‌شده روی همین سیستم ذخیره می‌شود و با پروفایل‌های دیگر مشترک نیست.</p>';
+    body =
+      '<h4>Profile Wallet</h4>' +
+      '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
+      '<label>Private Key</label>' +
+      '<input id="wpPk" type="password" placeholder="0x..." />' +
+      '<button class="primary" id="wpImport">Import Key</button>' +
+      '<p id="wpErr" class="error"></p>' +
+      '<p class="muted" style="font-size:11px">Encrypted and stored locally for this profile only. Never shared with other profiles.</p>';
   } else {
     const netRows = st.networks.map((n) => {
       const on = !!st.autoSign[n.chainId];
-      return '<div class="wnet-row"><span>' + n.name + (n.testnet ? ' <i>(تست)</i>' : '') + '</span><label class="switch"><input type="checkbox" data-chain="' + n.chainId + '" class="wpAutoSign" ' + (on ? 'checked' : '') + ' /><span class="slider"></span></label></div>';
+      return '<div class="wnet-row"><span>' + esc(n.name) + (n.testnet ? ' <i>(Testnet)</i>' : '') + '</span><label class="switch"><input type="checkbox" data-chain="' + esc(n.chainId) + '" class="wpAutoSign" ' + (on ? 'checked' : '') + ' /><span class="slider"></span></label></div>';
     }).join('');
-    body = '<h4>ولت این پروفایل</h4><p class="muted" style="font-size:11px;margin-top:0">' + (inst.label || '') + '</p><code class="addr" style="display:block;margin-bottom:10px">' + st.address + '</code><label>سقف قیمت گس (gwei)</label><input id="wpGasCap" type="number" min="0" placeholder="بدون سقف" value="' + (st.gasCapGwei || '') + '" /><p class="muted" style="font-size:11px;margin:8px 0 0">امضای خودکار به تفکیک شبکه:</p><div id="wpNets" style="margin:4px 0 10px">' + netRows + '</div><button class="ghost" id="wpReveal">نمایش کلید خصوصی</button><button class="ghost danger" id="wpRemove">حذف ولت این پروفایل</button>';
+    body =
+      '<h4>Profile Wallet</h4>' +
+      '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
+      '<code class="addr" style="display:block;margin-bottom:10px">' + esc(st.address) + '</code>' +
+      '<label>Gas Price Cap (gwei)</label>' +
+      '<input id="wpGasCap" type="number" min="0" placeholder="No cap" value="' + esc(st.gasCapGwei || '') + '" />' +
+      '<p class="muted" style="font-size:11px;margin:8px 0 0">Auto-sign per network:</p>' +
+      '<div id="wpNets" style="margin:4px 0 10px">' + netRows + '</div>' +
+      '<button class="ghost" id="wpReveal">Reveal Private Key</button>' +
+      '<button class="ghost danger" id="wpRemove">Remove Profile Wallet</button>';
   }
   popup.innerHTML = body;
   if (!st.address) {
@@ -269,7 +329,7 @@ function renderWalletPopupBody(inst, st) {
         if (chk.checked) {
           const isTestnet = await window.api.walletIsTestnet(inst.instanceId, chainId);
           if (!isTestnet) {
-            const ok = confirm('این شبکه mainnet واقعیه — با روشن کردن امضای خودکار، دیگه هیچ تاییدیه‌ای قبل از تراکنش‌های این پروفایل روی این شبکه نمی‌بینی. مطمئنی؟');
+            const ok = confirm('This is a real mainnet. Enabling auto-sign will skip confirmation dialogs for transactions on this network for this profile. Are you sure?');
             if (!ok) { chk.checked = false; return; }
           }
         }
@@ -278,11 +338,26 @@ function renderWalletPopupBody(inst, st) {
       };
     });
     $('wpReveal').onclick = async () => {
+      let password;
+      if (ui.lockEnabled) {
+        closeWalletPopup();
+        openModal('<h3>Enter App Lock Password</h3><input id="rkPass" type="password" placeholder="Password" /><p id="rkErr" class="error"></p><button class="primary" id="rkOk">Reveal</button><button class="ghost" id="rkNo">Cancel</button>');
+        $('rkNo').onclick = closeModal;
+        $('rkOk').onclick = async () => {
+          password = $('rkPass').value;
+          const r = await window.api.walletRevealKey(inst.instanceId, password);
+          if (!r.ok) { $('rkErr').textContent = r.error || 'Incorrect password'; return; }
+          closeModal();
+          if (r.key) alert('Private key for this profile:\n' + r.key + '\n\nNever share this with anyone.');
+        };
+        setTimeout(() => $('rkPass').focus(), 50);
+        return;
+      }
       const r = await window.api.walletRevealKey(inst.instanceId);
-      if (r.key) alert('کلید خصوصی این پروفایل:\n' + r.key + '\n\nهرگز این را با کسی به اشتراک نگذارید.');
+      if (r.ok && r.key) alert('Private key for this profile:\n' + r.key + '\n\nNever share this with anyone.');
     };
     $('wpRemove').onclick = async () => {
-      if (confirm('ولت این پروفایل حذف بشه؟ اگر جای دیگری از کلید بکاپ نگرفته باشید، دیگر قابل بازیابی نیست.')) {
+      if (confirm('Remove wallet from this profile? If you have not backed up your private key, it cannot be recovered.')) {
         await window.api.walletRemove(inst.instanceId);
         const st2 = await window.api.walletGetState(inst.instanceId);
         renderWalletPopupBody(inst, st2);
@@ -314,22 +389,27 @@ document.addEventListener('click', (e) => {
 if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); toggleWalletPopup(); };
 
 if (window.api.onWalletConfirmRequest) window.api.onWalletConfirmRequest((req) => {
-  const tag = '<p class="muted" style="font-size:11px;margin-top:0">پروفایل: ' + (req.profileLabel || '') + '</p>';
+  const tag = '<p class="muted" style="font-size:11px;margin-top:0">Profile: ' + esc(req.profileLabel || '') + '</p>';
   let body;
   if (req.kind === 'connect') {
-    body = '<h3>درخواست اتصال ولت</h3>' + tag + '<p>سایت <b>' + req.origin + '</b> می‌خواهد به آدرس ولت این پروفایل دسترسی داشته باشد.</p>';
+    body = '<h3>Wallet Connection Request</h3>' + tag + '<p>Site <b>' + esc(req.origin) + '</b> wants to access this profile\'s wallet address.</p>';
   } else if (req.kind === 'tx') {
-    let valueEth = '0';
-    try { valueEth = (Number(BigInt(req.valueWei || '0x0')) / 1e18).toString(); } catch {}
-    body = '<h3>تایید تراکنش</h3>' + tag + '<p>از سایت: <b>' + req.origin + '</b></p><p>شبکه: ' + req.netName + '</p><p>به آدرس: <code class="addr">' + req.to + '</code></p><p>مقدار: ' + valueEth + ' ' + (req.symbol || '') + '</p><p>قیمت گس فعلی: ' + req.gasPriceGwei + ' gwei' + (req.overCap ? ' <b style="color:#ff6b6b">(بالاتر از سقفی که تعیین کرده‌اید)</b>' : '') + '</p>';
+    body =
+      '<h3>Confirm Transaction</h3>' + tag +
+      '<p>From: <b>' + esc(req.origin) + '</b></p>' +
+      '<p>Network: ' + esc(req.netName) + '</p>' +
+      '<p>To: <code class="addr">' + esc(req.to) + '</code></p>' +
+      '<p>Value: ' + esc(req.valueFormatted || ('0 ' + (req.symbol || ''))) + '</p>' +
+      '<p>Current Gas Price: ' + esc(req.gasPriceGwei) + ' gwei' + (req.overCap ? ' <b style="color:#ff6b6b">(Above your configured cap)</b>' : '') + '</p>';
   } else if (req.kind === 'sign') {
-    body = '<h3>تایید امضای پیام</h3>' + tag + '<p>از سایت: <b>' + req.origin + '</b></p><p style="word-break:break-all">' + String(req.message || '') + '</p>';
+    body = '<h3>Confirm Message Signature</h3>' + tag + '<p>From: <b>' + esc(req.origin) + '</b></p><p style="word-break:break-all">' + esc(req.message || '') + '</p>';
   } else {
-    body = '<h3>تایید امضا</h3>' + tag + '<p>سایت <b>' + req.origin + '</b> درخواست امضای داده ساخت‌یافته (Typed Data) دارد.</p>';
+    body = '<h3>Confirm Signature</h3>' + tag + '<p>Site <b>' + esc(req.origin) + '</b> requests a Typed Data signature.</p>';
   }
-  openModal(body + '<button class="primary" id="waApprove">تایید</button><button class="ghost" id="waReject">رد</button>');
-  $('waApprove').onclick = () => { window.api.walletConfirmResponse(req.id, true); closeModal(); };
-  $('waReject').onclick = () => { window.api.walletConfirmResponse(req.id, false); closeModal(); };
+  activeWalletConfirmId = req.id;
+  openModal(body + '<button class="primary" id="waApprove">Approve</button><button class="ghost" id="waReject">Reject</button>');
+  $('waApprove').onclick = () => { activeWalletConfirmId = null; window.api.walletConfirmResponse(req.id, true); closeModal(); };
+  $('waReject').onclick = () => { activeWalletConfirmId = null; window.api.walletConfirmResponse(req.id, false); closeModal(); };
 });
 
 if ($('btnAdd')) $('btnAdd').onclick = renderAddDrawer;
@@ -341,9 +421,12 @@ if ($('btnSettings')) $('btnSettings').onclick = () => renderSettings('gen');
 
 if ($('unlockBtn')) $('unlockBtn').onclick = async () => {
   const r = await window.api.unlock($('unlockInput').value);
-  if (r.ok) { $('lockScreen').classList.add('hidden'); showView(); }
-  else $('unlockErr').textContent = 'رمز اشتباه است';
+  if (r.ok) { $('lockScreen').classList.add('hidden'); $('unlockInput').value = ''; $('unlockErr').textContent = ''; showView(); }
+  else $('unlockErr').textContent = 'Incorrect password';
 };
+if ($('unlockInput')) $('unlockInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && $('unlockBtn')) $('unlockBtn').click();
+});
 
 window.api.onBoot((data) => {
   ui.version = data.version;
@@ -356,17 +439,17 @@ window.api.getUi().then((data) => { ui = data; renderSidebar(); renderToolbar();
 
 if (window.api.onAskRename) {
   window.api.onAskRename((payload) => {
-    if (payload.type === 'bookmark') askName('تغییر نام بوکمارک', payload.value, (n) => window.api.renameBookmark(payload.id, n));
-    else if (payload.type === 'instance') askName('تغییر نام', payload.value, (n) => window.api.renameInstance(payload.id, n));
-    else askName('نام پوشه', payload.value, (n) => window.api.renameFolder(payload.id, n));
+    if (payload.type === 'bookmark') askName('Rename Bookmark', payload.value, (n) => window.api.renameBookmark(payload.id, n));
+    else if (payload.type === 'instance') askName('Rename Account', payload.value, (n) => window.api.renameInstance(payload.id, n));
+    else askName('Rename Folder', payload.value, (n) => window.api.renameFolder(payload.id, n));
   });
 }
 
 if (window.api.onAskDelete) {
   window.api.onAskDelete((instanceId) => {
     const inst = (ui.instances || []).find((i) => i.instanceId === instanceId);
-    const name = inst ? inst.label : 'این اکانت';
-    if (confirm('«' + name + '» حذف بشه؟ لاگین و اطلاعاتش برای همیشه پاک میشه.')) {
+    const name = inst ? inst.label : 'this account';
+    if (confirm('Delete "' + name + '"? Its session, data, and wallet will be permanently removed.')) {
       window.api.removeInstance(instanceId);
     }
   });
@@ -375,13 +458,16 @@ if (window.api.onAskDelete) {
 function showUpdateToast(data) {
   const bar = document.createElement('div');
   bar.className = 'update-toast';
-  bar.innerHTML = '<span>نسخه جدید ' + data.latest + ' آماده است</span><button class="primary" id="updNow">بروزرسانی</button><button class="ghost" id="updLater">بعداً</button>';
+  bar.innerHTML = '<span>Version ' + esc(data.latest) + ' is available</span><button class="primary" id="updNow">Update</button><button class="ghost" id="updLater">Later</button>';
   document.body.appendChild(bar);
   $('updLater').onclick = () => bar.remove();
   $('updNow').onclick = async () => {
-    bar.innerHTML = '<span>در حال دانلود و نصب…</span>';
+    bar.innerHTML = '<span>Downloading and installing...</span>';
     const r = await window.api.applyUpdate();
-    if (!r.ok) { bar.innerHTML = '<span>' + (r.error || 'بروزرسانی ناموفق بود') + '</span><button class="ghost" id="updClose">بستن</button>'; $('updClose').onclick = () => bar.remove(); }
+    if (!r.ok) {
+      bar.innerHTML = '<span>' + esc(r.error || 'Update failed') + '</span><button class="ghost" id="updClose">Close</button>';
+      $('updClose').onclick = () => bar.remove();
+    }
   };
 }
 if (window.api.onUpdateAvailable) window.api.onUpdateAvailable(showUpdateToast);
@@ -393,7 +479,6 @@ if (window.api.onUpdateAvailable) window.api.onUpdateAvailable(showUpdateToast);
     if (now - last > 10000) { last = now; window.api.ping(); }
   });
 });
-
 
 /* ======================= Bookmarks ======================= */
 const liveNav = {};
@@ -411,7 +496,7 @@ function updateStar() {
   const marked = !!(pg && (ui.bookmarks || []).some((b) => b.url === pg.url));
   btn.innerHTML = marked ? '&#9733;' : '&#9734;';
   btn.classList.toggle('starred', marked);
-  btn.title = marked ? 'حذف بوکمارک (Ctrl+D)' : 'افزودن بوکمارک (Ctrl+D)';
+  btn.title = marked ? 'Remove bookmark (Ctrl+D)' : 'Add bookmark (Ctrl+D)';
 }
 function toggleCurrentBookmark() {
   const pg = currentPage();
@@ -431,7 +516,7 @@ function renderBookmarksBar() {
   const list = ui.bookmarks || [];
   if (!list.length) {
     const h = document.createElement('span'); h.className = 'bm-hint';
-    h.textContent = 'برای افزودن بوکمارک روی ☆ کنار نوار آدرس بزن (Ctrl+D)';
+    h.textContent = 'Click ☆ next to the address bar to bookmark a page (Ctrl+D)';
     bar.appendChild(h);
   }
   list.forEach((b) => {
@@ -473,7 +558,15 @@ if (window.api.onTabAudio) window.api.onTabAudio(({ instanceId, tabId, audible }
 let actOpen = false;
 let actList = [];
 const ACT_DEFAULT_PCT = 0.2;
-const KIND_LABEL = { tx: 'تراکنش', sign: 'امضای پیام', 'sign-typed': 'امضای داده (Typed)', connect: 'اتصال سایت', 'switch-chain': 'تغییر شبکه', 'add-chain': 'افزودن شبکه', rpc: 'درخواست RPC' };
+const KIND_LABEL = {
+  tx: 'Transaction',
+  sign: 'Message Sign',
+  'sign-typed': 'Typed Data Sign',
+  connect: 'Site Connect',
+  'switch-chain': 'Switch Network',
+  'add-chain': 'Add Network',
+  rpc: 'RPC Request',
+};
 const STATUS_ICON = { ok: '\u2705', error: '\u274C', blocked: '\u26D4', rejected: '\u270B' };
 
 function actPct() { const p = ui.settings && ui.settings.activityPanelPct; return (typeof p === 'number' && p > 0.08 && p < 0.6) ? p : ACT_DEFAULT_PCT; }
@@ -482,7 +575,7 @@ function applyActWidth(px) {
   document.documentElement.style.setProperty('--act-w', px + 'px');
   return px;
 }
-const shortStr = (a, h, t) => (a && a.length > h + t + 1) ? a.slice(0, h) + '…' + a.slice(-t) : (a || '');
+const shortStr = (a, h, t) => (a && a.length > h + t + 1) ? a.slice(0, h) + '...' + a.slice(-t) : (a || '');
 const hostOf = (o) => { try { return new URL(o).host; } catch { return o || ''; } };
 
 function actItemEl(e) {
@@ -490,21 +583,21 @@ function actItemEl(e) {
   const row = document.createElement('div'); row.className = 'act-row';
   const kind = document.createElement('span'); kind.className = 'act-kind';
   kind.textContent = (STATUS_ICON[e.status] || '•') + ' ' + (KIND_LABEL[e.kind] || e.kind);
-  if (e.auto) { const b = document.createElement('span'); b.className = 'act-badge'; b.textContent = 'خودکار'; kind.appendChild(b); }
+  if (e.auto) { const b = document.createElement('span'); b.className = 'act-badge'; b.textContent = 'Auto'; kind.appendChild(b); }
   const time = document.createElement('span'); time.className = 'act-time'; time.textContent = new Date(e.ts).toLocaleTimeString('en-GB');
   row.append(kind, time); d.appendChild(row);
   const meta = [];
   if (e.netName) meta.push(e.netName);
   if (e.value) meta.push(e.value);
-  if (e.to) meta.push('به ' + shortStr(e.to, 6, 4));
-  if (e.gasGwei) meta.push('گس ' + e.gasGwei + ' gwei');
+  if (e.to) meta.push('To ' + shortStr(e.to, 6, 4));
+  if (e.gasGwei) meta.push('Gas ' + e.gasGwei + ' gwei');
   if (e.kind === 'rpc' && e.method) meta.push(e.method);
   if (e.origin) meta.push(hostOf(e.origin));
   if (meta.length) { const m = document.createElement('div'); m.className = 'act-meta'; m.textContent = meta.join(' · '); d.appendChild(m); }
   if (e.message) { const m = document.createElement('div'); m.className = 'act-msg'; m.textContent = e.message; d.appendChild(m); }
   if (e.hash) {
-    const h = document.createElement('div'); h.className = 'act-hash'; h.textContent = shortStr(e.hash, 12, 8); h.title = 'کلیک: کپی هش تراکنش\n' + e.hash;
-    h.onclick = () => { try { navigator.clipboard.writeText(e.hash); h.textContent = 'کپی شد ✓'; setTimeout(() => { h.textContent = shortStr(e.hash, 12, 8); }, 1200); } catch {} };
+    const h = document.createElement('div'); h.className = 'act-hash'; h.textContent = shortStr(e.hash, 12, 8); h.title = 'Click to copy tx hash\n' + e.hash;
+    h.onclick = () => { try { navigator.clipboard.writeText(e.hash); h.textContent = 'Copied ✓'; setTimeout(() => { h.textContent = shortStr(e.hash, 12, 8); }, 1200); } catch {} };
     d.appendChild(h);
   }
   return d;
@@ -517,7 +610,7 @@ function renderActivityList() {
   list.innerHTML = '';
   if (!items.length) {
     const em = document.createElement('div'); em.className = 'act-empty';
-    em.textContent = f === 'bad' ? 'هیچ خطایی ثبت نشده 👌' : 'هنوز فعالیتی ثبت نشده.\nوقتی سایتی تراکنش یا امضا بخواد، اینجا زنده می‌بینی.';
+    em.textContent = f === 'bad' ? 'No errors recorded' : 'No activity yet.\nTransactions and signatures will appear here live.';
     list.appendChild(em); return;
   }
   items.forEach((e) => list.appendChild(actItemEl(e)));
@@ -549,7 +642,7 @@ async function refreshActivityButton() {
   if (!inst) { btn.classList.add('hidden'); closeActivityPanel(); return; }
   const st = await window.api.walletGetState(inst.instanceId);
   const cur = activeInstance();
-  if (!cur || cur.instanceId !== inst.instanceId) return;           // profile changed meanwhile
+  if (!cur || cur.instanceId !== inst.instanceId) return;
   const any = !!st.address && Object.values(st.autoSign || {}).some(Boolean);
   btn.classList.toggle('hidden', !any);
   if (!any) { btn.classList.remove('has-alert'); closeActivityPanel(); }
@@ -560,7 +653,7 @@ if ($('actClose')) $('actClose').onclick = closeActivityPanel;
 if ($('actFilter')) $('actFilter').onchange = renderActivityList;
 if ($('actClear')) $('actClear').onclick = async () => {
   const inst = activeInstance(); if (!inst) return;
-  if (confirm('لاگ اکتیویتی این پروفایل پاک بشه؟')) { await window.api.walletClearActivity(inst.instanceId); actList = []; renderActivityList(); }
+  if (confirm('Clear activity log for this profile?')) { await window.api.walletClearActivity(inst.instanceId); actList = []; renderActivityList(); }
 };
 if (window.api.onWalletActivity) window.api.onWalletActivity(({ instanceId, entry }) => {
   const inst = activeInstance();
@@ -570,7 +663,6 @@ if (window.api.onWalletActivity) window.api.onWalletActivity(({ instanceId, entr
 });
 window.addEventListener('resize', () => { if (actOpen) window.api.setRightPanel(applyActWidth(Math.round(window.innerWidth * actPct()))); });
 
-// Drag the left edge to resize. The page view is hidden while dragging so mouse events reach this document.
 if ($('actResizer')) {
   const rz = $('actResizer');
   rz.addEventListener('mousedown', (e) => {

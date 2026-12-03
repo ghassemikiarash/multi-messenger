@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fa" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
   <title>Multi Messenger</title>
@@ -10,7 +10,7 @@
     <div class="brand" title="Multi Messenger">MM</div>
     <div id="navList" class="nav-list"></div>
     <div class="side-footer">
-      <button class="icon-btn" id="btnAdd" title="+">+</button>
+      <button class="icon-btn" id="btnAdd" title="Add account or folder">+</button>
       <button class="icon-btn" id="btnLock" title="Lock">&#128274;</button>
       <button class="icon-btn" id="btnSettings" title="Settings">&#9881;</button>
     </div>
@@ -18,24 +18,24 @@
   <div id="toolbar" class="toolbar">
     <div id="tabStrip" class="tabstrip"></div>
     <div class="navrow">
-      <button class="nav-btn" id="navBack" title="بازگشت">&#8249;</button>
-      <button class="nav-btn" id="navForward" title="جلو">&#8250;</button>
-      <button class="nav-btn" id="navReload" title="بارگذاری مجدد">&#8635;</button>
-      <input id="addressBar" class="address-bar" dir="ltr" spellcheck="false" placeholder="آدرس یا جستجو…" />
-      <button class="nav-btn" id="btnBookmark" title="بوکمارک (Ctrl+D)">&#9734;</button>
-      <button class="nav-btn activity-btn hidden" id="btnWalletActivity" title="اکتیویتی ولت">&#9889;</button>
-      <button class="nav-btn wallet-icon" id="btnWalletProfile" title="ولت این پروفایل">&#128176;</button>
+      <button class="nav-btn" id="navBack" title="Back">&#8249;</button>
+      <button class="nav-btn" id="navForward" title="Forward">&#8250;</button>
+      <button class="nav-btn" id="navReload" title="Reload">&#8635;</button>
+      <input id="addressBar" class="address-bar" dir="ltr" spellcheck="false" placeholder="Enter URL or search..." />
+      <button class="nav-btn" id="btnBookmark" title="Bookmark (Ctrl+D)">&#9734;</button>
+      <button class="nav-btn activity-btn hidden" id="btnWalletActivity" title="Wallet Activity">&#9889;</button>
+      <button class="nav-btn wallet-icon" id="btnWalletProfile" title="Profile Wallet">&#128176;</button>
     </div>
     <div id="bookmarksBar" class="bookmarks-bar"></div>
   </div>
   <div id="activityPanel" class="activity-panel hidden">
-    <div class="act-resizer" id="actResizer" title="بکش تا اندازه عوض بشه — دابل‌کلیک: برگشت به یک‌پنجم"></div>
+    <div class="act-resizer" id="actResizer" title="Drag to resize — Double-click to reset"></div>
     <div class="act-head">
-      <div class="act-title"><b>اکتیویتی ولت</b><span id="actProfile" class="muted"></span></div>
+      <div class="act-title"><b>Wallet Activity</b><span id="actProfile" class="muted"></span></div>
       <div class="act-tools">
-        <select id="actFilter"><option value="all">همه</option><option value="bad">فقط خطاها</option></select>
-        <button class="ghost" id="actClear" title="پاک کردن لاگ">پاک</button>
-        <button class="ghost" id="actClose" title="بستن">&times;</button>
+        <select id="actFilter"><option value="all">All</option><option value="bad">Errors only</option></select>
+        <button class="ghost" id="actClear" title="Clear log">Clear</button>
+        <button class="ghost" id="actClose" title="Close">&times;</button>
       </div>
     </div>
     <div id="actList" class="act-list"></div>
@@ -45,9 +45,9 @@
     <div class="card">
       <div class="logo-lg">MM</div>
       <h1 id="lockTitle">Multi Messenger</h1>
-      <p class="muted" id="lockHint"></p>
-      <input id="unlockInput" type="password" />
-      <button class="primary" id="unlockBtn">OK</button>
+      <p class="muted" id="lockHint">Enter your password to unlock</p>
+      <input id="unlockInput" type="password" placeholder="Password" />
+      <button class="primary" id="unlockBtn">Unlock</button>
       <p id="unlockErr" class="error"></p>
     </div>
   </div>
