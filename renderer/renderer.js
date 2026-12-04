@@ -307,6 +307,7 @@ function renderToolbar() {
   if (inst && inst.instanceId !== actBtnFor) { actBtnFor = inst.instanceId; refreshActivityButton(); }
   updateStar();
   if (walletPopupInstanceId && (!inst || inst.instanceId !== walletPopupInstanceId)) closeWalletPopup();
+  if (vpnPopupOpen) renderVpnPopup();
   const vpnBtn = $('btnProfileVpn');
   if (vpnBtn && inst) {
     const st = (ui.vpnStatus && ui.vpnStatus[inst.instanceId]) || (inst.proxy && inst.proxy.enabled ? 'connected' : 'off');
@@ -372,7 +373,7 @@ function closeWalletPopup() {
   if (el && !el.classList.contains('hidden')) {
     el.classList.add('hidden');
     el.innerHTML = '';
-    if ($('activityPanel') && $('activityPanel').classList.contains('hidden')) {
+    if (!vpnPopupOpen && $('activityPanel') && $('activityPanel').classList.contains('hidden')) {
       window.api.setRightPanel(0);
     }
   }
@@ -586,21 +587,124 @@ if ($('walletPopup')) {
 
 document.addEventListener('click', (e) => {
   const popup = $('walletPopup');
-  if (!popup || popup.classList.contains('hidden')) return;
-  if (e.composedPath().includes(popup) || e.target.id === 'btnWalletProfile') return;
-  closeWalletPopup();
+  if (popup && !popup.classList.contains('hidden')) {
+    if (!e.composedPath().includes(popup) && e.target.id !== 'btnWalletProfile') closeWalletPopup();
+  }
+  const vp = $('vpnPopup');
+  if (vp && !vp.classList.contains('hidden')) {
+    if (!e.composedPath().includes(vp) && e.target.id !== 'btnProfileVpn') closeVpnPopup();
+  }
 });
 
-if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); toggleWalletPopup(); };
-if ($('btnProfileVpn')) {
-  $('btnProfileVpn').onclick = async () => {
-    const inst = activeInstance();
-    if (!inst) return;
+let vpnPopupOpen = false;
+function closeVpnPopup() {
+  const vp = $('vpnPopup');
+  if (vp) vp.classList.add('hidden');
+  vpnPopupOpen = false;
+  if (!walletPopupInstanceId && !actOpen) window.api.setRightPanel(0);
+}
+function renderVpnPopup() {
+  const vp = $('vpnPopup');
+  const inst = activeInstance();
+  if (!vp || !inst) return;
+  const p = inst.proxy;
+  const st = (ui.vpnStatus && ui.vpnStatus[inst.instanceId]) || (p && p.enabled ? 'connected' : 'off');
+  const geo = ui.vpnGeo && ui.vpnGeo[inst.instanceId];
+  const err = ui.vpnError && ui.vpnError[inst.instanceId];
+  const isOn = !!(p && p.enabled);
+
+  const statusColor = st === 'connected' ? '#3ecf8e' : (st === 'connecting' ? '#f5a623' : '#ff5d73');
+  const statusLabel = st === 'connected' ? 'CONNECTED' : (st === 'connecting' ? 'CONNECTING...' : (st === 'blocked' ? 'BLOCKED (KILL SWITCH)' : (st === 'error' ? 'ERROR' : 'DISCONNECTED')));
+
+  let infoHtml = '';
+  if (p) {
+    infoHtml =
+      '<div class="vpn-popup-card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
+          '<span class="muted" style="font-size:11.5px">Protocol</span>' +
+          '<b style="text-transform:uppercase;font-size:12px">' + esc(p.protocol || 'wireguard') + '</b>' +
+        '</div>' +
+        (geo ? (
+          '<div style="font-size:12px;line-height:1.5">' +
+            '<div><b>IP:</b> ' + esc(geo.ip) + '</div>' +
+            '<div><b>Location:</b> ' + esc([geo.city, geo.countryCode].filter(Boolean).join(', ') || '-') + '</div>' +
+            '<div><b>Timezone:</b> ' + esc(geo.timezone || '-') + '</div>' +
+            '<div><b>Locale:</b> ' + esc(geo.locale || '-') + '</div>' +
+            '<div><b>Latency:</b> ' + esc(geo.latencyMs || 0) + ' ms</div>' +
+          '</div>'
+        ) : (err ? '<div style="color:#ff6b81;font-size:11.5px;word-break:break-word">' + esc(err) + '</div>' : '<div class="muted" style="font-size:11.5px">No active tunnel info yet.</div>')) +
+      '</div>';
+  } else {
+    infoHtml = '<div class="vpn-popup-card"><div class="muted" style="font-size:12px">No VPN configured for this profile yet.</div></div>';
+  }
+
+  vp.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+      '<h4 style="margin:0;font-size:14px">Profile VPN</h4>' +
+      '<button class="wnet-mini-btn" id="vpClose">&times;</button>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">' +
+      '<span style="width:9px;height:9px;border-radius:50%;background:' + statusColor + ';display:inline-block"></span>' +
+      '<b style="color:' + statusColor + ';font-size:12.5px">' + esc(statusLabel) + '</b>' +
+    '</div>' +
+    infoHtml +
+    (p ? (
+      isOn
+        ? '<button class="vpn-popup-btn disconnect" id="vpToggleBtn">Turn VPN OFF</button>'
+        : '<button class="vpn-popup-btn connect" id="vpToggleBtn">Turn VPN ON</button>'
+    ) : '') +
+    (p && isOn ? '<button class="vpn-popup-btn ghost" id="vpCheckBtn">Sync IP Fingerprint &amp; Test</button>' : '') +
+    '<button class="vpn-popup-btn ghost" id="vpEditBtn">Edit VPN / Protocol Settings</button>' +
+    '<p id="vpMsg" class="muted" style="font-size:11.5px;margin:8px 0 0"></p>';
+
+  if ($('vpClose')) $('vpClose').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); };
+  if ($('vpToggleBtn')) $('vpToggleBtn').onclick = async (e) => {
+    e.stopPropagation();
+    $('vpToggleBtn').disabled = true;
+    $('vpMsg').textContent = isOn ? 'Disconnecting...' : 'Connecting...';
     const res = await window.api.toggleProfileVpn(inst.instanceId);
-    if (res && res.needsConfig) openProfileModal(inst.instanceId, 'proxy');
+    if (res && res.needsConfig) {
+      closeVpnPopup();
+      openProfileModal(inst.instanceId, 'proxy');
+      return;
+    }
+    renderVpnPopup();
+  };
+  if ($('vpCheckBtn')) $('vpCheckBtn').onclick = async (e) => {
+    e.stopPropagation();
+    $('vpMsg').textContent = 'Checking IP & syncing TZ/Geo/Locale...';
+    const res = await window.api.testProfileProxy(inst.instanceId);
+    if (res && res.ok) {
+      $('vpMsg').textContent = 'OK: ' + res.ip + ' (' + [res.city, res.country].filter(Boolean).join(', ') + ') · ' + (res.latencyMs || 0) + 'ms';
+    } else {
+      $('vpMsg').textContent = 'Failed: ' + ((res && res.error) || 'Connection error');
+    }
+  };
+  if ($('vpEditBtn')) $('vpEditBtn').onclick = (e) => {
+    e.stopPropagation();
+    closeVpnPopup();
+    openProfileModal(inst.instanceId, 'proxy');
+  };
+}
+
+if ($('vpnPopup')) $('vpnPopup').onclick = (e) => e.stopPropagation();
+if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); toggleWalletPopup(); };
+if ($('btnProfileVpn')) {
+  $('btnProfileVpn').onclick = (e) => {
+    e.stopPropagation();
+    const vp = $('vpnPopup');
+    if (!vp) return;
+    if (!vp.classList.contains('hidden')) { closeVpnPopup(); return; }
+    closeWalletPopup();
+    if (actOpen) closeActivityPanel();
+    vpnPopupOpen = true;
+    vp.classList.remove('hidden');
+    window.api.setRightPanel(320);
+    renderVpnPopup();
   };
   $('btnProfileVpn').oncontextmenu = (e) => {
     e.preventDefault();
+    closeVpnPopup();
     const inst = activeInstance();
     if (inst) openProfileModal(inst.instanceId, 'proxy');
   };

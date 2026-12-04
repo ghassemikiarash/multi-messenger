@@ -38,6 +38,7 @@ const headerPartitions = new Set();
 const permissionPartitions = new Set();
 const proxyAuthByPartition = new Map();
 const vpnProcs = new Map(); // instanceId -> { type, proc, port, files: [] }
+const applyingProxyLocks = new Map(); // instanceId -> Promise
 const killSwitchTripped = new Set(); // partition strings actively blocked by Kill Switch
 const vpnRuntimeStatus = {}; // instanceId -> 'off' | 'connecting' | 'connected' | 'blocked' | 'error'
 const vpnRuntimeError = {}; // instanceId -> string
@@ -214,6 +215,20 @@ async function preLockKillSwitch(ses, instanceId, p) {
 
 async function applyProxyToInstance(inst) {
   if (!inst || !inst.instanceId) return;
+  const prev = applyingProxyLocks.get(inst.instanceId) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => applyProxyToInstanceInner(inst));
+  applyingProxyLocks.set(inst.instanceId, run);
+  try {
+    return await run;
+  } finally {
+    if (applyingProxyLocks.get(inst.instanceId) === run) {
+      applyingProxyLocks.delete(inst.instanceId);
+    }
+  }
+}
+
+async function applyProxyToInstanceInner(inst) {
+  if (!inst || !inst.instanceId) return;
   const partition = 'persist:' + inst.instanceId;
   const ses = session.fromPartition(partition);
   const p = inst.proxy;
@@ -257,16 +272,19 @@ async function applyProxyToInstance(inst) {
       const proc = spawn(wpBin, ['-c', confPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       vpnProcs.set(inst.instanceId, { type: 'wireguard', proc, port: localPort, files: [confPath] });
 
+      let wgErr = '';
+      if (proc.stdout) proc.stdout.on('data', () => {});
+      if (proc.stderr) proc.stderr.on('data', (d) => { wgErr = (wgErr + String(d || '')).slice(-300); });
       proc.on('exit', () => {
         const cur = vpnProcs.get(inst.instanceId);
         if (cur && cur.proc === proc) {
           vpnProcs.delete(inst.instanceId);
           const latest = state.instances.find((x) => x.instanceId === inst.instanceId);
           if (latest && latest.proxy && latest.proxy.enabled && latest.proxy.killSwitch !== false) {
-            engageKillSwitch(ses, inst.instanceId, 'WireGuard tunnel disconnected');
+            engageKillSwitch(ses, inst.instanceId, wgErr.trim() || 'WireGuard tunnel disconnected');
           } else {
             vpnRuntimeStatus[inst.instanceId] = 'error';
-            vpnRuntimeError[inst.instanceId] = 'WireGuard disconnected';
+            vpnRuntimeError[inst.instanceId] = wgErr.trim() || 'WireGuard disconnected';
             sendUi();
           }
         }
@@ -275,7 +293,7 @@ async function applyProxyToInstance(inst) {
       const ready = await vpn.waitForPort(localPort, 4000);
       if (!ready || !vpnProcs.has(inst.instanceId)) {
         stopVpnTunnel(inst.instanceId);
-        return handleTunnelFailure('WireGuard tunnel failed to start');
+        return handleTunnelFailure(wgErr.trim() || 'WireGuard tunnel failed to start');
       }
       killSwitchTripped.delete(partition);
       proxyAuthByPartition.delete(partition);
@@ -301,7 +319,8 @@ async function applyProxyToInstance(inst) {
       vpnProcs.set(inst.instanceId, { type: 'v2ray', proc, port: localPort, files: [confPath] });
 
       let lastErr = '';
-      proc.stderr.on('data', (d) => { lastErr = String(d || '').trim().slice(-200); });
+      if (proc.stdout) proc.stdout.on('data', () => {});
+      if (proc.stderr) proc.stderr.on('data', (d) => { lastErr = String(d || '').trim().slice(-200); });
       proc.on('exit', () => {
         const cur = vpnProcs.get(inst.instanceId);
         if (cur && cur.proc === proc) {
@@ -461,6 +480,7 @@ function startVpnWatchdog() {
     for (const inst of state.instances) {
       const p = inst.proxy;
       if (!p || !p.enabled) continue;
+      if (applyingProxyLocks.has(inst.instanceId)) continue;
       const st = vpnRuntimeStatus[inst.instanceId];
       if (st === 'connecting') continue;
       const ses = session.fromPartition('persist:' + inst.instanceId);
@@ -898,7 +918,7 @@ function createViewForTab(instance, tab) {
   applyPermissionHandlers(partition, wc.session);
   attachBlockerToPartition(partition, view);
   applySpoofToWebContents(instance.instanceId, wc);
-  if (instance.proxy && instance.proxy.enabled && !vpnProcs.has(instance.instanceId) && vpnRuntimeStatus[instance.instanceId] !== 'connected') {
+  if (instance.proxy && instance.proxy.enabled && !applyingProxyLocks.has(instance.instanceId) && !vpnProcs.has(instance.instanceId) && vpnRuntimeStatus[instance.instanceId] !== 'connected') {
     applyProxyToInstance(instance);
   }
 

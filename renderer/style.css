@@ -523,6 +523,41 @@ select {
 }
 .proxy-dot.connecting { background: #f5a623; }
 .proxy-dot.blocked, .proxy-dot.error { background: #ff3b5c; }
+.vpn-popup {
+  position: fixed;
+  top: var(--toolbar-h, 112px);
+  right: 0;
+  bottom: 0;
+  width: 320px;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  padding: 14px;
+  z-index: 62;
+  overflow-y: auto;
+  text-align: left;
+  font-size: 13px;
+}
+.vpn-popup.hidden { display: none; }
+.vpn-popup-card {
+  background: #0f1115;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.vpn-popup-btn {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 0;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.vpn-popup-btn.connect { background: #22c55e; color: #09130d; }
+.vpn-popup-btn.disconnect { background: #ef4444; color: #fff; }
+.vpn-popup-btn.ghost { background: #1c212c; color: var(--text); border: 1px solid var(--line); font-weight: 500; }
 .wallet-popup h4 { margin: 0 0 6px; font-size: 14px; }
 .wallet-popup input, .wallet-popup select { width: 100%; margin: 0 0 8px; padding: 8px 10px; background: #0f1115; border: 1px solid var(--line); border-radius: 10px; color: var(--text); font-size: 12.5px; }
 .wallet-popup button { width: 100%; margin-top: 6px; padding: 8px; border-radius: 10px; border: 0; cursor: pointer; font-size: 12.5px; }
