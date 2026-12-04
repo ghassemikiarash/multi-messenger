@@ -158,7 +158,21 @@ function buildStreamSettingsFromParams(params, defaultSni) {
     };
   }
 
-  if (netType === 'ws') {
+  if (netType === 'tcp' && (params.get('headerType') || '').toLowerCase() === 'http') {
+    const hostHdr = params.get('host') || '';
+    const pathHdr = params.get('path') || '/';
+    stream.tcpSettings = {
+      header: {
+        type: 'http',
+        request: {
+          version: '1.1',
+          method: 'GET',
+          path: [pathHdr],
+          headers: hostHdr ? { Host: hostHdr.split(',').map((s) => s.trim()).filter(Boolean) } : {},
+        },
+      },
+    };
+  } else if (netType === 'ws') {
     stream.wsSettings = {
       path: params.get('path') || '/',
       headers: params.get('host') ? { Host: params.get('host') } : {},

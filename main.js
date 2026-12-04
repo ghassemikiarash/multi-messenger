@@ -174,7 +174,7 @@ async function fetchIpGeoViaSession(ses) {
   } catch {}
 
   try {
-    const res3 = await ses.fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(8000) });
+    const res3 = await ses.fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(6000) });
     if (res3.ok) {
       const d3 = await res3.json();
       return {
@@ -191,6 +191,33 @@ async function fetchIpGeoViaSession(ses) {
         acceptLanguage: 'en-US,en;q=0.9',
         latencyMs: Date.now() - t0,
       };
+    }
+  } catch {}
+
+  try {
+    const res4 = await ses.fetch('https://1.1.1.1/cdn-cgi/trace', { signal: AbortSignal.timeout(6000) });
+    if (res4.ok) {
+      const txt = await res4.text();
+      const ipM = txt.match(/^ip=(.+)$/m);
+      const locM = txt.match(/^loc=(.+)$/m);
+      if (ipM && ipM[1]) {
+        const cc = locM ? locM[1].trim() : '';
+        const loc = vpn.getLocaleForCountry(cc);
+        return {
+          ip: ipM[1].trim(),
+          countryCode: cc,
+          country: cc,
+          city: '',
+          lat: null,
+          lon: null,
+          timezone: '',
+          isp: 'Cloudflare',
+          locale: loc.locale,
+          languages: loc.languages,
+          acceptLanguage: loc.acceptLanguage,
+          latencyMs: Date.now() - t0,
+        };
+      }
     }
   } catch {}
   return null;
@@ -296,8 +323,14 @@ async function applyProxyToInstanceInner(inst) {
       vpnProcs.set(inst.instanceId, { type: 'wireguard', proc, port: localPort, files: [confPath] });
 
       let wgErr = '';
-      if (proc.stdout) proc.stdout.on('data', () => {});
-      if (proc.stderr) proc.stderr.on('data', (d) => { wgErr = (wgErr + String(d || '')).slice(-300); });
+      const onWgLog = (d) => {
+        const s = String(d || '');
+        if (/error|failed|fatal|invalid|refused|denied/i.test(s)) {
+          wgErr = (wgErr + '\n' + s.trim()).slice(-300);
+        }
+      };
+      if (proc.stdout) proc.stdout.on('data', onWgLog);
+      if (proc.stderr) proc.stderr.on('data', onWgLog);
       proc.on('exit', () => {
         const cur = vpnProcs.get(inst.instanceId);
         if (cur && cur.proc === proc) {
@@ -322,10 +355,14 @@ async function applyProxyToInstanceInner(inst) {
       proxyAuthByPartition.delete(partition);
       await ses.closeAllConnections().catch(() => {});
       await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:' + localPort, proxyBypassRules: '' });
+      const geo = await syncGeoSpoofForInstance(inst);
+      if (!geo) {
+        stopVpnTunnel(inst.instanceId);
+        return handleTunnelFailure(wgErr.trim() || 'WireGuard handshake timed out (endpoint unreachable or blocked)');
+      }
       vpnRuntimeStatus[inst.instanceId] = 'connected';
       vpnRuntimeError[inst.instanceId] = '';
       sendUi();
-      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
       return;
     }
 
@@ -342,8 +379,12 @@ async function applyProxyToInstanceInner(inst) {
       vpnProcs.set(inst.instanceId, { type: 'v2ray', proc, port: localPort, files: [confPath] });
 
       let lastErr = '';
-      if (proc.stdout) proc.stdout.on('data', () => {});
-      if (proc.stderr) proc.stderr.on('data', (d) => { lastErr = String(d || '').trim().slice(-200); });
+      const onXrayLog = (d) => {
+        const s = String(d || '').trim();
+        if (s) lastErr = (lastErr + '\n' + s).slice(-300);
+      };
+      if (proc.stdout) proc.stdout.on('data', onXrayLog);
+      if (proc.stderr) proc.stderr.on('data', onXrayLog);
       proc.on('exit', () => {
         const cur = vpnProcs.get(inst.instanceId);
         if (cur && cur.proc === proc) {
@@ -359,7 +400,7 @@ async function applyProxyToInstanceInner(inst) {
         }
       });
 
-      const ready = await vpn.waitForPort(localPort, 4500);
+      const ready = await vpn.waitForPort(localPort, 5000);
       if (!ready || !vpnProcs.has(inst.instanceId)) {
         stopVpnTunnel(inst.instanceId);
         return handleTunnelFailure(lastErr || 'Xray tunnel failed to listen');
@@ -368,10 +409,14 @@ async function applyProxyToInstanceInner(inst) {
       proxyAuthByPartition.delete(partition);
       await ses.closeAllConnections().catch(() => {});
       await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:' + localPort, proxyBypassRules: '' });
+      const geo = await syncGeoSpoofForInstance(inst);
+      if (!geo) {
+        stopVpnTunnel(inst.instanceId);
+        return handleTunnelFailure(lastErr || 'Xray server did not respond (check config or network)');
+      }
       vpnRuntimeStatus[inst.instanceId] = 'connected';
       vpnRuntimeError[inst.instanceId] = '';
       sendUi();
-      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
       return;
     }
 
@@ -479,10 +524,13 @@ async function applyProxyToInstanceInner(inst) {
         proxyRules: proto + '://' + String(p.host).trim() + ':' + port,
         proxyBypassRules: '',
       });
+      const geo = await syncGeoSpoofForInstance(inst);
+      if (!geo) {
+        return handleTunnelFailure('Proxy server unreachable or authentication failed');
+      }
       vpnRuntimeStatus[inst.instanceId] = 'connected';
       vpnRuntimeError[inst.instanceId] = '';
       sendUi();
-      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
     } else {
       return handleTunnelFailure('Missing VPN/Proxy configuration');
     }
@@ -1663,14 +1711,25 @@ function setupIpc() {
 }
 
 app.on('login', (event, webContents, _details, authInfo, callback) => {
-  if (!authInfo || !authInfo.isProxy || !webContents) return;
+  if (!authInfo || !authInfo.isProxy) return;
   try {
-    const ses = webContents.session;
-    for (const [partition, creds] of proxyAuthByPartition.entries()) {
-      if (session.fromPartition(partition) === ses) {
+    if (webContents) {
+      const ses = webContents.session;
+      for (const [partition, creds] of proxyAuthByPartition.entries()) {
+        if (session.fromPartition(partition) === ses) {
+          event.preventDefault();
+          callback(creds.username, creds.password);
+          return;
+        }
+      }
+    }
+    if (state && Array.isArray(state.instances)) {
+      const host = String(authInfo.host || '').toLowerCase();
+      const port = Number(authInfo.port || 0);
+      const match = state.instances.find((i) => i.proxy && i.proxy.enabled && String(i.proxy.host || '').trim().toLowerCase() === host && (!port || Number(i.proxy.port) === port));
+      if (match && match.proxy) {
         event.preventDefault();
-        callback(creds.username, creds.password);
-        return;
+        callback(String(match.proxy.username || ''), String(match.proxy.password || ''));
       }
     }
   } catch {}

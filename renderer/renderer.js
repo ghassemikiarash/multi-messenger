@@ -1197,10 +1197,16 @@ function openProfileModal(instanceId, activeTab) {
         if ($('pmProxyPaste') && $('pmProxyPaste').value.trim()) {
           const parsed = parseWindscribeInput($('pmProxyPaste').value);
           if (parsed) draftProxy = { ...draftProxy, enabled: true, killSwitch: true, autoMatchIp: true, ...parsed };
+          else syncDraftFromDom();
         } else {
           syncDraftFromDom();
         }
-        $('pmProxyStatus').textContent = 'Connecting, syncing TZ/Geo/Locale & testing IP...';
+        if ($('pmProxyEn') && !$('pmProxyEn').checked) {
+          $('pmProxyEn').checked = true;
+          draftProxy.enabled = true;
+        }
+        $('pmErr').textContent = '';
+        $('pmProxyStatus').textContent = 'Connecting, verifying tunnel, syncing TZ/Geo/Locale...';
         const saveRes = await window.api.updateProfile({ instanceId, proxy: draftProxy });
         if (!saveRes.ok) { $('pmErr').textContent = saveRes.error || 'Invalid proxy'; return; }
         const res = await window.api.testProfileProxy(instanceId);
