@@ -1,4 +1,4 @@
-const { app, BrowserWindow, BrowserView, ipcMain, Menu, clipboard, shell } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, Menu, clipboard, shell, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -33,7 +33,71 @@ let blocker = null;
 const blockedPartitions = new Set();
 const headerPartitions = new Set();
 const permissionPartitions = new Set();
+const proxyAuthByPartition = new Map();
 let pendingBlockerViews = [];
+
+async function applyProxyToInstance(inst) {
+  if (!inst || !inst.instanceId) return;
+  const partition = 'persist:' + inst.instanceId;
+  const ses = session.fromPartition(partition);
+  const p = inst.proxy;
+  try {
+    if (p && p.enabled && p.host && p.port) {
+      const proto = ['socks5', 'https', 'http'].includes(p.protocol) ? p.protocol : 'socks5';
+      const port = Number(p.port);
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) return;
+      proxyAuthByPartition.set(partition, {
+        username: String(p.username || ''),
+        password: String(p.password || ''),
+      });
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({
+        proxyRules: proto + '://' + String(p.host).trim() + ':' + port,
+        proxyBypassRules: '',
+      });
+    } else {
+      proxyAuthByPartition.delete(partition);
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({ mode: 'direct' });
+    }
+  } catch (e) {
+    console.error('applyProxyToInstance error:', e && e.message);
+  }
+}
+
+function moveInstance(instanceId, direction) {
+  const step = direction < 0 ? -1 : 1;
+  const inst = state.instances.find((i) => i.instanceId === instanceId);
+  if (!inst) return;
+  if (inst.folderId) {
+    const folder = state.folders.find((f) => f.id === inst.folderId);
+    if (folder && Array.isArray(folder.itemIds)) {
+      const idx = folder.itemIds.indexOf(instanceId);
+      const next = idx + step;
+      if (idx >= 0 && next >= 0 && next < folder.itemIds.length) {
+        [folder.itemIds[idx], folder.itemIds[next]] = [folder.itemIds[next], folder.itemIds[idx]];
+        saveStateSoon();
+        sendUi();
+      }
+      return;
+    }
+  }
+  const topIds = state.order.filter((id) => {
+    const item = state.instances.find((i) => i.instanceId === id);
+    return item && !item.folderId;
+  });
+  const pos = topIds.indexOf(instanceId);
+  const nextPos = pos + step;
+  if (pos === -1 || nextPos < 0 || nextPos >= topIds.length) return;
+  const swapId = topIds[nextPos];
+  const a = state.order.indexOf(instanceId);
+  const b = state.order.indexOf(swapId);
+  if (a >= 0 && b >= 0) {
+    [state.order[a], state.order[b]] = [state.order[b], state.order[a]];
+    saveStateSoon();
+    sendUi();
+  }
+}
 
 function isNewerVersion(latest, current) {
   const a = String(latest || '').replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
@@ -102,6 +166,9 @@ function applyPermissionHandlers(partition, ses) {
       callback(false);
     });
     ses.setPermissionCheckHandler((_wc, permission) => {
+      if (permission === 'geolocation' && proxyAuthByPartition.has(partition)) {
+        return false;
+      }
       if (permission === 'notifications') {
         return state && state.settings ? state.settings.notifications !== false : true;
       }
@@ -383,6 +450,7 @@ function createViewForTab(instance, tab) {
   applyPrivacyHeaders(partition, wc.session);
   applyPermissionHandlers(partition, wc.session);
   attachBlockerToPartition(partition, view);
+  if (instance.proxy && instance.proxy.enabled) applyProxyToInstance(instance);
 
   const onNav = () => {
     try {
@@ -717,7 +785,20 @@ function setupIpc() {
   ipcMain.on('reorder-item', (_e, { draggedId, targetId }) => {
     if (!draggedId || !targetId || draggedId === targetId) return;
     const inst = state.instances.find((i) => i.instanceId === draggedId);
-    if (!inst) return;
+    const targetInst = state.instances.find((i) => i.instanceId === targetId);
+    if (!inst || !targetInst) return;
+    if (inst.folderId && inst.folderId === targetInst.folderId) {
+      const folder = state.folders.find((f) => f.id === inst.folderId);
+      if (folder && Array.isArray(folder.itemIds)) {
+        folder.itemIds = folder.itemIds.filter((id) => id !== draggedId);
+        const fIdx = folder.itemIds.indexOf(targetId);
+        if (fIdx === -1) folder.itemIds.push(draggedId);
+        else folder.itemIds.splice(fIdx, 0, draggedId);
+        saveStateSoon();
+        sendUi();
+        return;
+      }
+    }
     state.folders.forEach((f) => { f.itemIds = (f.itemIds || []).filter((id) => id !== draggedId); });
     inst.folderId = null;
     state.order = state.order.filter((id) => id !== draggedId);
@@ -726,6 +807,79 @@ function setupIpc() {
     else state.order.splice(idx, 0, draggedId);
     saveStateSoon();
     sendUi();
+  });
+  ipcMain.on('move-instance', (_e, { instanceId, direction }) => moveInstance(instanceId, direction));
+  ipcMain.handle('update-profile', async (_e, payload) => {
+    if (!payload || !payload.instanceId) return { ok: false, error: 'Invalid profile' };
+    const inst = state.instances.find((i) => i.instanceId === payload.instanceId);
+    if (!inst) return { ok: false, error: 'Profile not found' };
+    if (payload.label && String(payload.label).trim()) {
+      inst.label = String(payload.label).trim().slice(0, 40);
+    }
+    if (payload.color && /^#[0-9a-fA-F]{3,8}$/.test(String(payload.color))) {
+      inst.color = String(payload.color);
+    }
+    if (payload.customIcon !== undefined) {
+      inst.customIcon = payload.customIcon || null;
+    }
+    if (payload.proxy !== undefined) {
+      const p = payload.proxy;
+      if (p && p.host && p.port) {
+        const port = Number(p.port);
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+          return { ok: false, error: 'Proxy port must be between 1 and 65535' };
+        }
+        inst.proxy = {
+          enabled: !!p.enabled,
+          protocol: ['socks5', 'https', 'http'].includes(p.protocol) ? p.protocol : 'socks5',
+          host: String(p.host).trim().slice(0, 255),
+          port,
+          username: String(p.username || '').slice(0, 255),
+          password: String(p.password || '').slice(0, 255),
+        };
+      } else {
+        inst.proxy = null;
+      }
+      await applyProxyToInstance(inst);
+    }
+    saveStateSoon();
+    sendUi();
+    return { ok: true };
+  });
+  ipcMain.handle('test-profile-proxy', async (_e, instanceId) => {
+    const inst = state.instances.find((i) => i.instanceId === instanceId);
+    if (!inst) return { ok: false, error: 'Profile not found' };
+    await applyProxyToInstance(inst);
+    const ses = session.fromPartition('persist:' + instanceId);
+    try {
+      const res = await ses.fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      return {
+        ok: true,
+        ip: data.ip || 'Unknown',
+        country: data.country || '',
+        city: data.city || '',
+        org: data.org || '',
+        proxyEnabled: !!(inst.proxy && inst.proxy.enabled),
+      };
+    } catch (e) {
+      try {
+        const res2 = await ses.fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(8000) });
+        if (!res2.ok) throw new Error('HTTP ' + res2.status);
+        const data2 = await res2.json();
+        return {
+          ok: true,
+          ip: data2.ip || 'Unknown',
+          country: '',
+          city: '',
+          org: '',
+          proxyEnabled: !!(inst.proxy && inst.proxy.enabled),
+        };
+      } catch (e2) {
+        return { ok: false, error: (e2 && e2.message) || (e && e.message) || 'Connection failed' };
+      }
+    }
   });
   ipcMain.on('save-settings', (_e, settings) => {
     state.settings = { ...state.settings, ...(settings || {}) };
@@ -924,16 +1078,48 @@ function setupIpc() {
   ipcMain.handle('wallet-set-chain', (_e, { instanceId, chainId }) => { getOrCreateWallet(instanceId).setChain(chainId); return getOrCreateWallet(instanceId).getPublicState(); });
   ipcMain.handle('wallet-set-autosign', (_e, { instanceId, chainId, value }) => { getOrCreateWallet(instanceId).setAutoSign(chainId, value); return getOrCreateWallet(instanceId).getPublicState(); });
   ipcMain.handle('wallet-set-gascap', (_e, { instanceId, gwei }) => { getOrCreateWallet(instanceId).setGasCap(gwei); return getOrCreateWallet(instanceId).getPublicState(); });
+  ipcMain.handle('wallet-add-network', (_e, { instanceId, network }) => {
+    const w = getOrCreateWallet(instanceId);
+    const r = w.addNetwork(network);
+    return { ...r, state: w.getPublicState() };
+  });
+  ipcMain.handle('wallet-remove-network', (_e, { instanceId, chainId }) => {
+    const w = getOrCreateWallet(instanceId);
+    const r = w.removeNetwork(chainId);
+    return { ...r, state: w.getPublicState() };
+  });
+  ipcMain.handle('wallet-set-network-gas', (_e, { instanceId, chainId, gas }) => {
+    const w = getOrCreateWallet(instanceId);
+    w.setNetworkGas(chainId, gas);
+    return w.getPublicState();
+  });
   ipcMain.handle('wallet-is-testnet', (_e, { instanceId, chainId }) => getOrCreateWallet(instanceId).isTestnet(chainId));
 }
+
+app.on('login', (event, webContents, _details, authInfo, callback) => {
+  if (!authInfo || !authInfo.isProxy || !webContents) return;
+  try {
+    const ses = webContents.session;
+    for (const [partition, creds] of proxyAuthByPartition.entries()) {
+      if (session.fromPartition(partition) === ses) {
+        event.preventDefault();
+        callback(creds.username, creds.password);
+        return;
+      }
+    }
+  } catch {}
+});
 
 app.whenReady().then(() => {
   userDataPath = app.getPath('userData');
   statePath = path.join(userDataPath, 'state.json');
   lockPath = path.join(userDataPath, 'lock.json');
   state = loadState();
+  (state.instances || []).forEach((inst) => {
+    if (inst.proxy && inst.proxy.enabled) applyProxyToInstance(inst);
+  });
   setupIpc();
-  attachNativeMenus(() => ({ state, mainWindow, refresh: sendUi, saveStateSoon }));
+  attachNativeMenus(() => ({ state, mainWindow, refresh: sendUi, saveStateSoon, moveInstance }));
   createWindow();
   initAdblock();
   setInterval(sleepInactiveTabs, 60 * 1000);

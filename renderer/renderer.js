@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 let ui = { instances: [], folders: [], order: [], catalog: [], version: '', activeId: null, settings: {}, lockEnabled: false };
 let selectedAppId = null;
 let activeWalletConfirmId = null;
+let reorderMode = false;
 
 function esc(str) {
   return String(str == null ? '' : str)
@@ -76,6 +77,20 @@ function bindDrag(el, payload) {
   };
 }
 
+function renderProfileIconHtml(inst) {
+  const ci = inst && inst.customIcon;
+  if (ci && ci.type === 'image' && ci.dataUrl) {
+    return '<img class="custom-icon-img" src="' + esc(ci.dataUrl) + '" alt="" />';
+  }
+  if (ci && ci.type === 'emoji' && ci.value) {
+    return '<span class="custom-icon-emoji">' + esc(ci.value) + '</span>';
+  }
+  if (ci && ci.type === 'preset' && ci.appId && typeof iconSvg === 'function') {
+    return iconSvg(ci.appId);
+  }
+  return typeof iconSvg === 'function' ? iconSvg(inst.appId) : esc(inst.label[0] || '?');
+}
+
 function renderSidebar() {
   const list = $('navList');
   if (!list) return;
@@ -83,14 +98,23 @@ function renderSidebar() {
   const byId = Object.fromEntries((ui.instances || []).map((i) => [i.instanceId, i]));
   const inFolder = new Set();
   (ui.folders || []).forEach((f) => (f.itemIds || []).forEach((id) => inFolder.add(id)));
+  let itemIdx = 0;
   const addBtn = (inst) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'nav-item-wrap';
+    wrap.style.animationDelay = Math.min(itemIdx * 22, 240) + 'ms';
+    itemIdx++;
+
     const btn = document.createElement('button');
     btn.className = 'service-btn' + (inst.instanceId === ui.activeId ? ' active' : '');
     btn.style.background = inst.color || '#7c5cff';
-    btn.title = inst.label;
-    btn.innerHTML = typeof iconSvg === 'function' ? iconSvg(inst.appId) : esc(inst.label[0] || '?');
+    btn.title = inst.label + (inst.proxy && inst.proxy.enabled ? ' (Proxy Active)' : '');
+    btn.innerHTML = renderProfileIconHtml(inst);
     if ((inst.tabs || []).some((t) => !t.muted && ui.audio && ui.audio[inst.instanceId + '::' + t.id])) {
       const dot = document.createElement('span'); dot.className = 'audio-dot'; dot.textContent = '\uD83D\uDD0A'; btn.appendChild(dot);
+    }
+    if (inst.proxy && inst.proxy.enabled) {
+      const pdot = document.createElement('span'); pdot.className = 'proxy-dot'; pdot.title = 'Windscribe / Proxy active'; btn.appendChild(pdot);
     }
     btn.onclick = () => window.api.switchInstance(inst.instanceId);
     btn.oncontextmenu = (e) => {
@@ -98,10 +122,30 @@ function renderSidebar() {
       window.api.accountMenu(inst.instanceId);
     };
     bindDrag(btn, { type: 'item', id: inst.instanceId });
-    list.appendChild(btn);
+    wrap.appendChild(btn);
+
+    if (reorderMode) {
+      const ctrl = document.createElement('div');
+      ctrl.className = 'reorder-controls';
+      const up = document.createElement('button');
+      up.className = 'reorder-mini';
+      up.textContent = '\u25B2';
+      up.title = 'Move Up';
+      up.onclick = (e) => { e.stopPropagation(); window.api.moveInstance(inst.instanceId, -1); };
+      const dn = document.createElement('button');
+      dn.className = 'reorder-mini';
+      dn.textContent = '\u25BC';
+      dn.title = 'Move Down';
+      dn.onclick = (e) => { e.stopPropagation(); window.api.moveInstance(inst.instanceId, 1); };
+      ctrl.appendChild(up);
+      ctrl.appendChild(dn);
+      wrap.appendChild(ctrl);
+    }
+    list.appendChild(wrap);
   };
   (ui.folders || []).forEach((f) => {
     const wrap = document.createElement('div');
+    wrap.className = 'nav-item-wrap';
     const fb = document.createElement('button');
     fb.className = 'folder-btn';
     fb.textContent = f.open ? 'v' : '>';
@@ -115,6 +159,14 @@ function renderSidebar() {
   });
   const ordered = (ui.order && ui.order.length) ? ui.order : (ui.instances || []).map((i) => i.instanceId);
   ordered.forEach((id) => { if (byId[id] && !inFolder.has(id)) addBtn(byId[id]); });
+}
+
+if ($('btnReorder')) {
+  $('btnReorder').onclick = () => {
+    reorderMode = !reorderMode;
+    $('btnReorder').classList.toggle('active-mode', reorderMode);
+    renderSidebar();
+  };
 }
 
 function renderAddDrawer() {
@@ -286,6 +338,9 @@ if (window.api.onTabNavUpdate) window.api.onTabNavUpdate((data) => {
 let walletPopupInstanceId = null;
 function closeWalletPopup() { const el = $('walletPopup'); if (el) { el.classList.add('hidden'); el.innerHTML = ''; } walletPopupInstanceId = null; showView(); }
 
+let expandedGasChainId = null;
+let showAddNetworkForm = false;
+
 function renderWalletPopupBody(inst, st) {
   const popup = $('walletPopup');
   let body;
@@ -299,17 +354,63 @@ function renderWalletPopupBody(inst, st) {
       '<p id="wpErr" class="error"></p>' +
       '<p class="muted" style="font-size:11px">Encrypted and stored locally for this profile only. Never shared with other profiles.</p>';
   } else {
+    const gasByChain = st.gasByChain || {};
+    const chainOpts = st.networks.map((n) =>
+      '<option value="' + esc(n.chainId) + '"' + (n.chainId === st.chainId ? ' selected' : '') + '>' + esc(n.name) + ' (' + esc(n.symbol) + ')</option>'
+    ).join('');
     const netRows = st.networks.map((n) => {
       const on = !!st.autoSign[n.chainId];
-      return '<div class="wnet-row"><span>' + esc(n.name) + (n.testnet ? ' <i>(Testnet)</i>' : '') + '</span><label class="switch"><input type="checkbox" data-chain="' + esc(n.chainId) + '" class="wpAutoSign" ' + (on ? 'checked' : '') + ' /><span class="slider"></span></label></div>';
+      const g = gasByChain[n.chainId] || {};
+      const hasGas = g.gasCapGwei != null || g.maxFeeGwei != null || g.priorityFeeGwei != null || g.gasLimit != null;
+      const isExpanded = expandedGasChainId === n.chainId;
+      return '<div class="wnet-card">' +
+        '<div class="wnet-row">' +
+          '<span>' + esc(n.name) + (n.testnet ? ' <i>(Testnet)</i>' : '') + '</span>' +
+          '<div class="wnet-actions">' +
+            '<button class="wnet-mini-btn wpGasToggle" data-chain="' + esc(n.chainId) + '" title="Gas settings">' + (hasGas ? '\u2699*' : '\u2699') + '</button>' +
+            '<button class="wnet-mini-btn danger wpNetDel" data-chain="' + esc(n.chainId) + '" title="Remove network">\u2715</button>' +
+            '<label class="switch"><input type="checkbox" data-chain="' + esc(n.chainId) + '" class="wpAutoSign" ' + (on ? 'checked' : '') + ' /><span class="slider"></span></label>' +
+          '</div>' +
+        '</div>' +
+        (isExpanded ? (
+          '<div class="wnet-gas-form" data-chain="' + esc(n.chainId) + '">' +
+            '<div class="wnet-gas-grid">' +
+              '<div><label>Gas Cap (gwei)</label><input class="ngCap" type="number" min="0" step="0.1" placeholder="Default" value="' + esc(g.gasCapGwei != null ? g.gasCapGwei : '') + '" /></div>' +
+              '<div><label>Max Fee (gwei)</label><input class="ngMax" type="number" min="0" step="0.1" placeholder="Auto" value="' + esc(g.maxFeeGwei != null ? g.maxFeeGwei : '') + '" /></div>' +
+              '<div><label>Priority Fee (gwei)</label><input class="ngTip" type="number" min="0" step="0.1" placeholder="Auto" value="' + esc(g.priorityFeeGwei != null ? g.priorityFeeGwei : '') + '" /></div>' +
+              '<div><label>Gas Limit</label><input class="ngLimit" type="number" min="0" step="1000" placeholder="Auto" value="' + esc(g.gasLimit != null ? g.gasLimit : '') + '" /></div>' +
+            '</div>' +
+            '<button class="primary wpSaveNetGas" data-chain="' + esc(n.chainId) + '" style="margin-top:6px;padding:6px">Save Gas Settings</button>' +
+          '</div>'
+        ) : '') +
+      '</div>';
     }).join('');
     body =
       '<h4>Profile Wallet</h4>' +
       '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
       '<code class="addr" style="display:block;margin-bottom:10px">' + esc(st.address) + '</code>' +
-      '<label>Gas Price Cap (gwei)</label>' +
+      '<label style="font-size:11px">Active Network</label>' +
+      '<select id="wpActiveChain">' + chainOpts + '</select>' +
+      '<label style="font-size:11px">Default Gas Cap (gwei)</label>' +
       '<input id="wpGasCap" type="number" min="0" placeholder="No cap" value="' + esc(st.gasCapGwei || '') + '" />' +
-      '<p class="muted" style="font-size:11px;margin:8px 0 0">Auto-sign per network:</p>' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;margin:6px 0 4px">' +
+        '<span class="muted" style="font-size:11px">Networks (Gas, Remove, Auto-sign):</span>' +
+        '<button class="wnet-mini-btn" id="wpToggleAddNet">' + (showAddNetworkForm ? 'Close' : '+ Add Network') + '</button>' +
+      '</div>' +
+      (showAddNetworkForm ? (
+        '<div class="wadd-net-form">' +
+          '<input id="wnName" placeholder="Network Name (e.g. Avalanche)" />' +
+          '<input id="wnRpc" placeholder="RPC URL (https://...)" dir="ltr" />' +
+          '<div class="wnet-gas-grid">' +
+            '<div><input id="wnChainId" type="number" min="1" placeholder="Chain ID (e.g. 43114)" /></div>' +
+            '<div><input id="wnSymbol" placeholder="Symbol (e.g. AVAX)" /></div>' +
+          '</div>' +
+          '<input id="wnExplorer" placeholder="Explorer URL (optional)" dir="ltr" style="margin-top:6px" />' +
+          '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;margin:2px 0 6px"><input id="wnTestnet" type="checkbox" style="width:auto;margin:0" /> Testnet</label>' +
+          '<p id="wnErr" class="error" style="margin:2px 0;font-size:11px"></p>' +
+          '<button class="primary" id="wnSaveNet">Save Network</button>' +
+        '</div>'
+      ) : '') +
       '<div id="wpNets" style="margin:4px 0 10px">' + netRows + '</div>' +
       '<button class="ghost" id="wpReveal">Reveal Private Key</button>' +
       '<button class="ghost danger" id="wpRemove">Remove Profile Wallet</button>';
@@ -322,7 +423,60 @@ function renderWalletPopupBody(inst, st) {
       else $('wpErr').textContent = r.error;
     };
   } else {
+    $('wpActiveChain').onchange = async () => {
+      const st2 = await window.api.walletSetChain(inst.instanceId, Number($('wpActiveChain').value));
+      renderWalletPopupBody(inst, st2);
+    };
     $('wpGasCap').onchange = () => window.api.walletSetGasCap(inst.instanceId, $('wpGasCap').value ? Number($('wpGasCap').value) : null);
+    $('wpToggleAddNet').onclick = () => {
+      showAddNetworkForm = !showAddNetworkForm;
+      renderWalletPopupBody(inst, st);
+    };
+    if ($('wnSaveNet')) {
+      $('wnSaveNet').onclick = async () => {
+        const res = await window.api.walletAddNetwork(inst.instanceId, {
+          name: $('wnName').value,
+          rpc: $('wnRpc').value,
+          chainId: Number($('wnChainId').value),
+          symbol: $('wnSymbol').value,
+          explorer: $('wnExplorer').value,
+          testnet: $('wnTestnet').checked,
+        });
+        if (!res.ok) { $('wnErr').textContent = res.error || 'Failed to add network'; return; }
+        showAddNetworkForm = false;
+        renderWalletPopupBody(inst, res.state);
+      };
+    }
+    popup.querySelectorAll('.wpGasToggle').forEach((btn) => {
+      btn.onclick = () => {
+        const cid = Number(btn.dataset.chain);
+        expandedGasChainId = expandedGasChainId === cid ? null : cid;
+        renderWalletPopupBody(inst, st);
+      };
+    });
+    popup.querySelectorAll('.wpSaveNetGas').forEach((btn) => {
+      btn.onclick = async () => {
+        const cid = Number(btn.dataset.chain);
+        const form = btn.closest('.wnet-gas-form');
+        const st2 = await window.api.walletSetNetworkGas(inst.instanceId, cid, {
+          gasCapGwei: form.querySelector('.ngCap').value,
+          maxFeeGwei: form.querySelector('.ngMax').value,
+          priorityFeeGwei: form.querySelector('.ngTip').value,
+          gasLimit: form.querySelector('.ngLimit').value,
+        });
+        expandedGasChainId = null;
+        renderWalletPopupBody(inst, st2);
+      };
+    });
+    popup.querySelectorAll('.wpNetDel').forEach((btn) => {
+      btn.onclick = async () => {
+        const cid = Number(btn.dataset.chain);
+        const res = await window.api.walletRemoveNetwork(inst.instanceId, cid);
+        if (!res.ok) { alert(res.error || 'Cannot remove network'); return; }
+        if (expandedGasChainId === cid) expandedGasChainId = null;
+        renderWalletPopupBody(inst, res.state);
+      };
+    });
     popup.querySelectorAll('.wpAutoSign').forEach((chk) => {
       chk.onchange = async () => {
         const chainId = Number(chk.dataset.chain);
@@ -453,6 +607,250 @@ if (window.api.onAskDelete) {
       window.api.removeInstance(instanceId);
     }
   });
+}
+
+function parseWindscribeInput(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return null;
+  if (/\[Interface\]/i.test(txt) || /PrivateKey\s*=/i.test(txt) || (/\bremote\s+\S+/i.test(txt) && /\bdev\s+tun/i.test(txt))) {
+    return { unsupportedVpnConfig: true };
+  }
+  const urlMatch = txt.match(/^(socks5h?|https?|http):\/\/(?:([^:@\s]+):([^@\s]*)@)?([^:\s/]+):(\d{2,5})/i);
+  if (urlMatch) {
+    return {
+      protocol: urlMatch[1].toLowerCase().startsWith('socks5') ? 'socks5' : urlMatch[1].toLowerCase(),
+      username: decodeURIComponent(urlMatch[2] || ''),
+      password: decodeURIComponent(urlMatch[3] || ''),
+      host: urlMatch[4],
+      port: Number(urlMatch[5]),
+    };
+  }
+  const colonParts = txt.split(':');
+  if (!/\s/.test(txt) && (colonParts.length === 2 || colonParts.length === 4) && /^\d{2,5}$/.test(colonParts[1])) {
+    return {
+      protocol: 'socks5',
+      host: colonParts[0],
+      port: Number(colonParts[1]),
+      username: colonParts[2] || '',
+      password: colonParts[3] || '',
+    };
+  }
+  const getField = (re) => {
+    const m = txt.match(re);
+    return m ? m[1].trim() : '';
+  };
+  const host = getField(/(?:hostname|server|host|address)\s*[:=]\s*([^\s]+)/i);
+  const portStr = getField(/(?:port)\s*[:=]\s*(\d{2,5})/i);
+  const username = getField(/(?:username|user)\s*[:=]\s*([^\s]+)/i);
+  const password = getField(/(?:password|pass)\s*[:=]\s*([^\s]+)/i);
+  const protoRaw = getField(/(?:protocol|type)\s*[:=]\s*(socks5|https|http)/i).toLowerCase();
+  if (host && portStr) {
+    return {
+      protocol: protoRaw || 'socks5',
+      host,
+      port: Number(portStr),
+      username,
+      password,
+    };
+  }
+  return null;
+}
+
+function resizeIconFileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read file'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file'));
+      img.onload = () => {
+        const size = 128;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        const scale = Math.max(size / img.width, size / img.height);
+        const w = img.width * scale;
+        const h = img.height * scale;
+        ctx.drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function openProfileModal(instanceId, activeTab) {
+  const inst = (ui.instances || []).find((i) => i.instanceId === instanceId);
+  if (!inst) return;
+  let tab = activeTab || 'general';
+  let draftLabel = inst.label || '';
+  let draftColor = inst.color || '#7c5cff';
+  let draftIcon = inst.customIcon ? { ...inst.customIcon } : null;
+  let draftProxy = inst.proxy ? { ...inst.proxy } : { enabled: false, protocol: 'socks5', host: '', port: '', username: '', password: '' };
+
+  const presetIds = Object.keys(typeof ICONS === 'object' ? ICONS : {});
+
+  const renderBody = () => {
+    const iconType = draftIcon ? draftIcon.type : 'default';
+    const presetHtml = presetIds.map((pid) => {
+      const sel = iconType === 'preset' && draftIcon.appId === pid ? ' selected' : '';
+      return '<button type="button" class="icon-preset-btn' + sel + '" data-pid="' + esc(pid) + '">' + iconSvg(pid) + '</button>';
+    }).join('');
+
+    const generalHtml =
+      '<label style="font-size:12px">Profile Name</label>' +
+      '<input id="pmLabel" value="' + esc(draftLabel) + '" />' +
+      '<label style="font-size:12px">Badge Color</label>' +
+      '<input id="pmColor" type="color" value="' + esc(draftColor) + '" style="height:40px;padding:4px" />' +
+      '<label style="font-size:12px">Profile Icon</label>' +
+      '<select id="pmIconType">' +
+        '<option value="default"' + (iconType === 'default' ? ' selected' : '') + '>Default App Icon</option>' +
+        '<option value="image"' + (iconType === 'image' ? ' selected' : '') + '>Custom Image (Upload)</option>' +
+        '<option value="emoji"' + (iconType === 'emoji' ? ' selected' : '') + '>Emoji / Short Text</option>' +
+        '<option value="preset"' + (iconType === 'preset' ? ' selected' : '') + '>Preset Icon</option>' +
+      '</select>' +
+      (iconType === 'image' ? (
+        '<input id="pmIconFile" type="file" accept="image/*" style="padding:8px" />' +
+        (draftIcon && draftIcon.dataUrl ? '<div style="margin:6px 0"><img src="' + esc(draftIcon.dataUrl) + '" style="width:46px;height:46px;border-radius:14px;object-fit:cover" /></div>' : '')
+      ) : '') +
+      (iconType === 'emoji' ? (
+        '<input id="pmIconEmoji" maxlength="4" placeholder="e.g. \uD83D\uDE80 or A1" value="' + esc((draftIcon && draftIcon.value) || '') + '" />'
+      ) : '') +
+      (iconType === 'preset' ? (
+        '<div class="icon-preset-grid">' + presetHtml + '</div>'
+      ) : '');
+
+    const proxyHtml =
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px">' +
+        '<input id="pmProxyEn" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.enabled ? 'checked' : '') + ' /> Enable Windscribe / Proxy for this profile' +
+      '</label>' +
+      '<div class="leak-badge">IP Leak Protection Active: WebRTC UDP leaks are disabled, SOCKS5 DNS resolves remotely, and Geolocation is blocked when proxy is enabled.</div>' +
+      '<label style="font-size:11.5px">Quick Paste Windscribe Config (SOCKS5 / HTTPS)</label>' +
+      '<textarea id="pmProxyPaste" rows="2" dir="ltr" placeholder="Paste socks5://user:pass@host:1080 or host:port:user:pass or Windscribe Hostname/Port/Username/Password"></textarea>' +
+      '<button type="button" class="ghost" id="pmParseBtn" style="width:100%;margin-bottom:8px;border:1px solid var(--line)">Parse Pasted Config</button>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>Protocol</label><select id="pmProxyProto" style="margin:0"><option value="socks5"' + (draftProxy.protocol === 'socks5' ? ' selected' : '') + '>SOCKS5 (Recommended)</option><option value="https"' + (draftProxy.protocol === 'https' ? ' selected' : '') + '>HTTPS</option><option value="http"' + (draftProxy.protocol === 'http' ? ' selected' : '') + '>HTTP</option></select></div>' +
+        '<div><label>Port</label><input id="pmProxyPort" type="number" min="1" max="65535" placeholder="1080" value="' + esc(draftProxy.port || '') + '" /></div>' +
+      '</div>' +
+      '<label style="font-size:11px;margin-top:8px;display:block">Host / Server</label>' +
+      '<input id="pmProxyHost" dir="ltr" placeholder="e.g. socks-nl.windscribe.com" value="' + esc(draftProxy.host || '') + '" />' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>Username</label><input id="pmProxyUser" dir="ltr" value="' + esc(draftProxy.username || '') + '" /></div>' +
+        '<div><label>Password</label><input id="pmProxyPass" type="password" dir="ltr" value="' + esc(draftProxy.password || '') + '" /></div>' +
+      '</div>' +
+      '<button type="button" class="ghost" id="pmTestIp" style="width:100%;margin-top:10px;border:1px solid var(--line)">Test IP / Check Leak</button>' +
+      '<p id="pmProxyStatus" class="muted" style="font-size:11.5px;margin:6px 0 0"></p>';
+
+    openModal(
+      '<div class="profile-modal">' +
+        '<h3 style="margin-top:0">Edit Profile</h3>' +
+        '<div class="profile-tabs">' +
+          '<button type="button" id="pmTabGen" class="' + (tab === 'general' ? 'active' : '') + '">Icon &amp; Name</button>' +
+          '<button type="button" id="pmTabProxy" class="' + (tab === 'proxy' ? 'active' : '') + '">Windscribe / Proxy</button>' +
+        '</div>' +
+        (tab === 'general' ? generalHtml : proxyHtml) +
+        '<p id="pmErr" class="error"></p>' +
+        '<button class="primary" id="pmSave">Save Changes</button>' +
+        '<button class="ghost" id="pmCancel" style="width:100%;margin-top:6px">Cancel</button>' +
+      '</div>'
+    );
+
+    const syncDraftFromDom = () => {
+      if ($('pmLabel')) draftLabel = $('pmLabel').value;
+      if ($('pmColor')) draftColor = $('pmColor').value;
+      if ($('pmIconEmoji')) draftIcon = { type: 'emoji', value: $('pmIconEmoji').value.trim() };
+      if ($('pmProxyEn')) {
+        draftProxy = {
+          enabled: $('pmProxyEn').checked,
+          protocol: $('pmProxyProto').value,
+          host: $('pmProxyHost').value.trim(),
+          port: $('pmProxyPort').value.trim(),
+          username: $('pmProxyUser').value,
+          password: $('pmProxyPass').value,
+        };
+      }
+    };
+
+    $('pmTabGen').onclick = () => { syncDraftFromDom(); tab = 'general'; renderBody(); };
+    $('pmTabProxy').onclick = () => { syncDraftFromDom(); tab = 'proxy'; renderBody(); };
+    $('pmCancel').onclick = closeModal;
+
+    if (tab === 'general') {
+      $('pmIconType').onchange = () => {
+        syncDraftFromDom();
+        const t = $('pmIconType').value;
+        if (t === 'default') draftIcon = null;
+        else if (t === 'image') draftIcon = { type: 'image', dataUrl: (draftIcon && draftIcon.dataUrl) || '' };
+        else if (t === 'emoji') draftIcon = { type: 'emoji', value: (draftIcon && draftIcon.value) || '\uD83D\uDE80' };
+        else if (t === 'preset') draftIcon = { type: 'preset', appId: (draftIcon && draftIcon.appId) || inst.appId || 'custom' };
+        renderBody();
+      };
+      if ($('pmIconFile')) {
+        $('pmIconFile').onchange = async (e) => {
+          const f = e.target.files && e.target.files[0];
+          if (!f) return;
+          try {
+            draftIcon = { type: 'image', dataUrl: await resizeIconFileToDataUrl(f) };
+            renderBody();
+          } catch (err) {
+            $('pmErr').textContent = err.message || 'Invalid image';
+          }
+        };
+      }
+      document.querySelectorAll('.icon-preset-btn').forEach((btn) => {
+        btn.onclick = () => {
+          syncDraftFromDom();
+          draftIcon = { type: 'preset', appId: btn.dataset.pid };
+          renderBody();
+        };
+      });
+    } else {
+      $('pmParseBtn').onclick = () => {
+        const parsed = parseWindscribeInput($('pmProxyPaste').value);
+        if (!parsed) { $('pmErr').textContent = 'Could not parse config. Enter Host and Port manually or paste socks5://user:pass@host:port'; return; }
+        if (parsed.unsupportedVpnConfig) {
+          $('pmErr').textContent = 'WireGuard/OpenVPN tunnel files cannot run inside a single profile tab. Use Windscribe Proxy Config Generator (SOCKS5 / HTTPS) instead.';
+          return;
+        }
+        $('pmErr').textContent = '';
+        draftProxy = { enabled: true, ...parsed };
+        renderBody();
+      };
+      $('pmTestIp').onclick = async () => {
+        syncDraftFromDom();
+        $('pmProxyStatus').textContent = 'Saving and testing IP...';
+        const saveRes = await window.api.updateProfile({ instanceId, proxy: draftProxy });
+        if (!saveRes.ok) { $('pmErr').textContent = saveRes.error || 'Invalid proxy'; return; }
+        const res = await window.api.testProfileProxy(instanceId);
+        if (res.ok) {
+          $('pmProxyStatus').textContent = (res.proxyEnabled ? 'Proxy IP: ' : 'Direct IP: ') + res.ip + (res.country ? ' (' + [res.city, res.country].filter(Boolean).join(', ') + ')' : '') + (res.org ? ' - ' + res.org : '');
+        } else {
+          $('pmProxyStatus').textContent = 'Test failed: ' + (res.error || 'Check host/port/credentials');
+        }
+      };
+    }
+
+    $('pmSave').onclick = async () => {
+      syncDraftFromDom();
+      const res = await window.api.updateProfile({
+        instanceId,
+        label: draftLabel,
+        color: draftColor,
+        customIcon: draftIcon,
+        proxy: draftProxy,
+      });
+      if (!res.ok) { $('pmErr').textContent = res.error || 'Failed to save profile'; return; }
+      closeModal();
+    };
+  };
+
+  renderBody();
+}
+
+if (window.api.onAskEditProfile) {
+  window.api.onAskEditProfile((instanceId) => openProfileModal(instanceId, 'general'));
 }
 
 function showUpdateToast(data) {

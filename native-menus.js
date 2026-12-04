@@ -2,7 +2,7 @@ const { ipcMain, Menu } = require('electron');
 
 module.exports = function attachNativeMenus(getCtx) {
   ipcMain.on('account-menu', (_e, instanceId) => {
-    const { state, mainWindow, saveStateSoon } = getCtx();
+    const { state, mainWindow, saveStateSoon, moveInstance } = getCtx();
     const inst = state.instances.find((i) => i.instanceId === instanceId);
     if (!inst || !mainWindow) return;
     const folderItems = (state.folders || []).map((f) => ({
@@ -19,7 +19,12 @@ module.exports = function attachNativeMenus(getCtx) {
     Menu.buildFromTemplate([
       { label: inst.label, enabled: false },
       { type: 'separator' },
+      { label: 'Edit Profile (Icon & Proxy)...', click: () => mainWindow.webContents.send('ask-edit-profile', instanceId) },
       { label: 'Rename', click: () => mainWindow.webContents.send('ask-rename', { type: 'instance', id: instanceId, value: inst.label }) },
+      { type: 'separator' },
+      { label: 'Move Up', click: () => { if (moveInstance) moveInstance(instanceId, -1); } },
+      { label: 'Move Down', click: () => { if (moveInstance) moveInstance(instanceId, 1); } },
+      { type: 'separator' },
       ...folderItems,
       {
         label: 'Remove from folder',

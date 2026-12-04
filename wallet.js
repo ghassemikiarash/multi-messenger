@@ -42,7 +42,15 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
   const settingsPath = path.join(userDataPath, 'wallet-settings.json');
   const keyPath = path.join(userDataPath, 'wallet-key.enc');
   let signer = null;
-  let settings = { chainId: 1, networks: [], autoSign: {}, gasCapGwei: null, approvedOrigins: [] };
+  let settings = {
+    chainId: 1,
+    networks: [],
+    hiddenNetworks: [],
+    autoSign: {},
+    gasCapGwei: null,
+    gasByChain: {},
+    approvedOrigins: [],
+  };
   const providersCache = {};
 
   function loadSettings() {
@@ -51,8 +59,10 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       settings = {
         chainId: raw.chainId || 1,
         networks: Array.isArray(raw.networks) ? raw.networks : [],
+        hiddenNetworks: Array.isArray(raw.hiddenNetworks) ? raw.hiddenNetworks.map(Number).filter(Number.isFinite) : [],
         autoSign: raw.autoSign && typeof raw.autoSign === 'object' ? raw.autoSign : {},
         gasCapGwei: typeof raw.gasCapGwei === 'number' ? raw.gasCapGwei : null,
+        gasByChain: raw.gasByChain && typeof raw.gasByChain === 'object' ? raw.gasByChain : {},
         approvedOrigins: Array.isArray(raw.approvedOrigins) ? raw.approvedOrigins : [],
       };
     } catch { /* keep defaults */ }
@@ -71,8 +81,78 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     } catch { return null; }
   }
 
-  function allNetworks() { return BUILTIN_NETWORKS.concat(settings.networks); }
+  function allNetworks() {
+    const customIds = new Set(settings.networks.map((n) => n.chainId));
+    const builtins = BUILTIN_NETWORKS.filter(
+      (n) => !settings.hiddenNetworks.includes(n.chainId) && !customIds.has(n.chainId)
+    );
+    return builtins.concat(settings.networks);
+  }
   function getNetwork(chainId) { return allNetworks().find((n) => n.chainId === chainId); }
+
+  function addNetwork(input) {
+    const chainId = Number(input && input.chainId);
+    const name = String((input && input.name) || '').trim().slice(0, 60);
+    const rpc = String((input && input.rpc) || '').trim();
+    const symbol = String((input && input.symbol) || 'ETH').trim().slice(0, 12) || 'ETH';
+    const explorer = isSafeRpcUrl(input && input.explorer) ? String(input.explorer).trim() : '';
+    const testnet = !!(input && input.testnet);
+    if (!Number.isInteger(chainId) || chainId <= 0) return { ok: false, error: 'Invalid Chain ID' };
+    if (!name) return { ok: false, error: 'Network name is required' };
+    if (!isSafeRpcUrl(rpc)) return { ok: false, error: 'Valid HTTP/HTTPS RPC URL is required' };
+    settings.hiddenNetworks = settings.hiddenNetworks.filter((id) => id !== chainId);
+    const netObj = { chainId, name, rpc, symbol, testnet, explorer };
+    const idx = settings.networks.findIndex((n) => n.chainId === chainId);
+    if (idx >= 0) settings.networks[idx] = netObj;
+    else settings.networks.push(netObj);
+    delete providersCache[chainId];
+    saveSettings();
+    return { ok: true };
+  }
+
+  function removeNetwork(chainId) {
+    const cid = Number(chainId);
+    const currentList = allNetworks();
+    if (currentList.length <= 1) return { ok: false, error: 'Cannot remove the last network' };
+    settings.networks = settings.networks.filter((n) => n.chainId !== cid);
+    if (BUILTIN_NETWORKS.some((n) => n.chainId === cid) && !settings.hiddenNetworks.includes(cid)) {
+      settings.hiddenNetworks.push(cid);
+    }
+    delete settings.autoSign[cid];
+    delete settings.gasByChain[cid];
+    delete providersCache[cid];
+    if (settings.chainId === cid) {
+      const remaining = allNetworks();
+      if (remaining.length) {
+        settings.chainId = remaining[0].chainId;
+        broadcastToPages('chainChanged', '0x' + settings.chainId.toString(16));
+      }
+    }
+    saveSettings();
+    return { ok: true };
+  }
+
+  function setNetworkGas(chainId, gasConfig) {
+    const cid = Number(chainId);
+    if (!Number.isInteger(cid) || cid <= 0) return;
+    const cleanNum = (v) => {
+      if (v === '' || v === null || v === undefined) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const next = {
+      gasCapGwei: cleanNum(gasConfig && gasConfig.gasCapGwei),
+      maxFeeGwei: cleanNum(gasConfig && gasConfig.maxFeeGwei),
+      priorityFeeGwei: cleanNum(gasConfig && gasConfig.priorityFeeGwei),
+      gasLimit: cleanNum(gasConfig && gasConfig.gasLimit),
+    };
+    if (next.gasCapGwei === null && next.maxFeeGwei === null && next.priorityFeeGwei === null && next.gasLimit === null) {
+      delete settings.gasByChain[cid];
+    } else {
+      settings.gasByChain[cid] = next;
+    }
+    saveSettings();
+  }
   function getProvider(chainId) {
     if (providersCache[chainId]) return providersCache[chainId];
     const net = getNetwork(chainId);
@@ -245,7 +325,8 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
           const feeData = await provider.getFeeData();
           const gasPriceWei = feeData.maxFeePerGas || feeData.gasPrice || 0n;
           const gasPriceGwei = Number(ethers.formatUnits(gasPriceWei, 'gwei'));
-          const cap = settings.gasCapGwei;
+          const netGas = (settings.gasByChain && settings.gasByChain[chainId]) || {};
+          const cap = (netGas.gasCapGwei != null && netGas.gasCapGwei > 0) ? netGas.gasCapGwei : settings.gasCapGwei;
           const overCap = !!cap && gasPriceGwei > cap;
           auto = !!settings.autoSign[chainId];
           if (auto && overCap) {
@@ -269,12 +350,24 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
             });
             if (!approved) throw providerError(4001, 'User rejected transaction');
           }
-          const sent = await connected.sendTransaction({
+          const txReq = {
             to: tx.to,
             value: tx.value ? BigInt(tx.value) : 0n,
             data: tx.data || '0x',
-            gasLimit: tx.gas ? BigInt(tx.gas) : undefined,
-          });
+            gasLimit: (netGas.gasLimit && netGas.gasLimit > 0) ? BigInt(Math.floor(netGas.gasLimit)) : (tx.gas ? BigInt(tx.gas) : undefined),
+          };
+          if (netGas.maxFeeGwei != null && netGas.maxFeeGwei > 0) {
+            const maxFeeWei = ethers.parseUnits(String(netGas.maxFeeGwei), 'gwei');
+            if (feeData.maxFeePerGas != null) {
+              txReq.maxFeePerGas = maxFeeWei;
+              if (netGas.priorityFeeGwei != null && netGas.priorityFeeGwei >= 0) {
+                txReq.maxPriorityFeePerGas = ethers.parseUnits(String(netGas.priorityFeeGwei), 'gwei');
+              }
+            } else {
+              txReq.gasPrice = maxFeeWei;
+            }
+          }
+          const sent = await connected.sendTransaction(txReq);
           logActivity({ ...base, auto, status: 'ok', hash: sent.hash, gasGwei: gasPriceGwei.toFixed(2) });
           return sent.hash;
         } catch (err) {
@@ -331,10 +424,14 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       networks: allNetworks(),
       autoSign: settings.autoSign,
       gasCapGwei: settings.gasCapGwei,
+      gasByChain: settings.gasByChain,
     }),
     setChain: (chainId) => { if (getNetwork(chainId)) { settings.chainId = chainId; saveSettings(); broadcastToPages('chainChanged', '0x' + chainId.toString(16)); } },
     setAutoSign: (chainId, value) => { settings.autoSign[chainId] = !!value; saveSettings(); },
     setGasCap: (gwei) => { settings.gasCapGwei = (gwei === null || gwei === '' ? null : Number(gwei)); saveSettings(); },
+    addNetwork,
+    removeNetwork,
+    setNetworkGas,
     isTestnet: (chainId) => { const n = getNetwork(chainId); return !!(n && n.testnet); },
   };
 }
