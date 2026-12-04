@@ -908,6 +908,7 @@ function openProfileModal(instanceId, activeTab) {
         ikev2: {},
       };
 
+  let draftStatusBanner = '';
   const presetIds = Object.keys(typeof ICONS === 'object' ? ICONS : {});
 
   const renderBody = () => {
@@ -1053,6 +1054,7 @@ function openProfileModal(instanceId, activeTab) {
           '<button type="button" id="pmTabProxy" class="' + (tab === 'proxy' ? 'active' : '') + '">Windscribe / Proxy</button>' +
         '</div>' +
         (tab === 'general' ? generalHtml : proxyHtml) +
+        (draftStatusBanner ? '<p style="color:#3ecf8e;font-size:12px;margin:6px 0 0">' + esc(draftStatusBanner) + '</p>' : '') +
         '<p id="pmErr" class="error"></p>' +
         '<button class="primary" id="pmSave">Save Changes</button>' +
         '<button class="ghost" id="pmCancel" style="width:100%;margin-top:6px">Cancel</button>' +
@@ -1161,8 +1163,8 @@ function openProfileModal(instanceId, activeTab) {
         }
         const parsed = parseWindscribeInput(rawText);
         if (!parsed) { $('pmErr').textContent = 'Could not parse config. Check format or enter fields manually.'; return false; }
-        $('pmErr').textContent = '';
         draftProxy = { ...draftProxy, enabled: true, killSwitch: true, autoMatchIp: true, ...parsed };
+        draftStatusBanner = 'Config parsed (' + String(parsed.protocol || '').toUpperCase() + '). Click Save Changes or Connect below.';
         renderBody();
         return true;
       };

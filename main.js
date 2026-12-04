@@ -172,6 +172,27 @@ async function fetchIpGeoViaSession(ses) {
       };
     }
   } catch {}
+
+  try {
+    const res3 = await ses.fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(8000) });
+    if (res3.ok) {
+      const d3 = await res3.json();
+      return {
+        ip: d3.ip || 'Unknown',
+        countryCode: '',
+        country: '',
+        city: '',
+        lat: null,
+        lon: null,
+        timezone: '',
+        isp: '',
+        locale: 'en-US',
+        languages: ['en-US', 'en'],
+        acceptLanguage: 'en-US,en;q=0.9',
+        latencyMs: Date.now() - t0,
+      };
+    }
+  } catch {}
   return null;
 }
 
@@ -247,7 +268,9 @@ async function applyProxyToInstanceInner(inst) {
       return;
     }
 
-    await preLockKillSwitch(ses, inst.instanceId, p);
+    vpnRuntimeStatus[inst.instanceId] = 'connecting';
+    vpnRuntimeError[inst.instanceId] = '';
+    sendUi();
 
     const handleTunnelFailure = async (errMsg) => {
       if (p.killSwitch !== false) {
@@ -488,8 +511,7 @@ function startVpnWatchdog() {
 
       if (p.protocol === 'wireguard' || p.protocol === 'v2ray') {
         const entry = vpnProcs.get(inst.instanceId);
-        if (!entry || !entry.proc || entry.proc.killed || !entry.port) healthy = false;
-        else healthy = await vpn.probeTcpPort(entry.port, 800);
+        healthy = !!(entry && entry.proc && !entry.proc.killed && entry.proc.exitCode === null);
       } else if (p.protocol === 'openvpn') {
         const entry = vpnProcs.get(inst.instanceId);
         healthy = !!(entry && entry.proc && !entry.proc.killed);
