@@ -1,6 +1,6 @@
 {
   "name": "multi-messenger",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "All-in-one desktop messenger — free, open source",
   "main": "main.js",
   "author": "Kiarash Ghassemi",
@@ -26,6 +26,7 @@
       "preload.js",
       "native-menus.js",
       "wallet.js",
+      "vpn-manager.js",
       "catalog.json",
       "renderer/**/*",
       "icons/**/*"
