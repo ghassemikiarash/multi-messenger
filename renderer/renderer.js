@@ -18,8 +18,7 @@ function showView() {
   const modalOpen = $('modal') && !$('modal').classList.contains('hidden');
   const drawerOpen = $('drawer') && !$('drawer').classList.contains('hidden');
   const lockOpen = $('lockScreen') && !$('lockScreen').classList.contains('hidden');
-  const popupOpen = $('walletPopup') && !$('walletPopup').classList.contains('hidden');
-  if (!modalOpen && !drawerOpen && !lockOpen && !popupOpen) window.api.setOverlay(false);
+  if (!modalOpen && !drawerOpen && !lockOpen) window.api.setOverlay(false);
 }
 
 function openModal(html) {
@@ -98,12 +97,9 @@ function renderSidebar() {
   const byId = Object.fromEntries((ui.instances || []).map((i) => [i.instanceId, i]));
   const inFolder = new Set();
   (ui.folders || []).forEach((f) => (f.itemIds || []).forEach((id) => inFolder.add(id)));
-  let itemIdx = 0;
   const addBtn = (inst) => {
     const wrap = document.createElement('div');
     wrap.className = 'nav-item-wrap';
-    wrap.style.animationDelay = Math.min(itemIdx * 22, 240) + 'ms';
-    itemIdx++;
 
     const btn = document.createElement('button');
     btn.className = 'service-btn' + (inst.instanceId === ui.activeId ? ' active' : '');
@@ -307,6 +303,20 @@ function renderToolbar() {
   if (inst && inst.instanceId !== actBtnFor) { actBtnFor = inst.instanceId; refreshActivityButton(); }
   updateStar();
   if (walletPopupInstanceId && (!inst || inst.instanceId !== walletPopupInstanceId)) closeWalletPopup();
+  const vpnBtn = $('btnProfileVpn');
+  if (vpnBtn && inst) {
+    const st = (ui.vpnStatus && ui.vpnStatus[inst.instanceId]) || (inst.proxy && inst.proxy.enabled ? 'connected' : 'off');
+    vpnBtn.classList.remove('on', 'blocked');
+    if (st === 'blocked') {
+      vpnBtn.classList.add('blocked');
+      vpnBtn.textContent = 'VPN: BLOCKED';
+    } else if (inst.proxy && inst.proxy.enabled) {
+      vpnBtn.classList.add('on');
+      vpnBtn.textContent = inst.proxy.protocol === 'wireguard' ? 'WG: ON' : 'VPN: ON';
+    } else {
+      vpnBtn.textContent = 'VPN: OFF';
+    }
+  }
   if (!$('addressBar')) return;
   if (!inst || !tab) { $('addressBar').value = ''; $('navBack').disabled = true; $('navForward').disabled = true; return; }
   if (document.activeElement !== $('addressBar')) $('addressBar').value = tab.url || '';
@@ -336,7 +346,17 @@ if (window.api.onTabNavUpdate) window.api.onTabNavUpdate((data) => {
 });
 
 let walletPopupInstanceId = null;
-function closeWalletPopup() { const el = $('walletPopup'); if (el) { el.classList.add('hidden'); el.innerHTML = ''; } walletPopupInstanceId = null; showView(); }
+function closeWalletPopup() {
+  const el = $('walletPopup');
+  if (el && !el.classList.contains('hidden')) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    if ($('activityPanel') && $('activityPanel').classList.contains('hidden')) {
+      window.api.setRightPanel(0);
+    }
+  }
+  walletPopupInstanceId = null;
+}
 
 let expandedGasChainId = null;
 let showAddNetworkForm = false;
@@ -344,9 +364,10 @@ let showAddNetworkForm = false;
 function renderWalletPopupBody(inst, st) {
   const popup = $('walletPopup');
   let body;
+  const hdr = '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px"><h4 style="margin:0">Profile Wallet</h4><button id="wpCloseBtn" class="wnet-mini-btn" title="Close">\u2715</button></div>';
   if (!st.address) {
     body =
-      '<h4>Profile Wallet</h4>' +
+      hdr +
       '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
       '<label>Private Key</label>' +
       '<input id="wpPk" type="password" placeholder="0x..." />' +
@@ -386,7 +407,7 @@ function renderWalletPopupBody(inst, st) {
       '</div>';
     }).join('');
     body =
-      '<h4>Profile Wallet</h4>' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px"><h4 style="margin:0">Profile Wallet</h4><button id="wpCloseBtn" class="wnet-mini-btn" title="Close">\u2715</button></div>' +
       '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
       '<code class="addr" style="display:block;margin-bottom:10px">' + esc(st.address) + '</code>' +
       '<label style="font-size:11px">Active Network</label>' +
@@ -416,6 +437,7 @@ function renderWalletPopupBody(inst, st) {
       '<button class="ghost danger" id="wpRemove">Remove Profile Wallet</button>';
   }
   popup.innerHTML = body;
+  if ($('wpCloseBtn')) $('wpCloseBtn').onclick = () => closeWalletPopup();
   if (!st.address) {
     $('wpImport').onclick = async () => {
       const r = await window.api.walletImportKey(inst.instanceId, $('wpPk').value);
@@ -526,21 +548,35 @@ async function toggleWalletPopup() {
   if (!popup.classList.contains('hidden')) { closeWalletPopup(); return; }
   const inst = activeInstance();
   if (!inst) return;
+  if ($('activityPanel') && !$('activityPanel').classList.contains('hidden')) {
+    $('activityPanel').classList.add('hidden');
+    if ($('btnWalletActivity')) $('btnWalletActivity').classList.remove('open');
+  }
   const st = await window.api.walletGetState(inst.instanceId);
   renderWalletPopupBody(inst, st);
   walletPopupInstanceId = inst.instanceId;
-  hideView();
   popup.classList.remove('hidden');
+  window.api.setRightPanel(350);
+}
+
+if ($('walletPopup')) {
+  $('walletPopup').addEventListener('click', (e) => e.stopPropagation());
 }
 
 document.addEventListener('click', (e) => {
   const popup = $('walletPopup');
   if (!popup || popup.classList.contains('hidden')) return;
-  if (popup.contains(e.target) || e.target.id === 'btnWalletProfile') return;
+  if (e.composedPath().includes(popup) || e.target.id === 'btnWalletProfile') return;
   closeWalletPopup();
 });
 
 if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); toggleWalletPopup(); };
+if ($('btnProfileVpn')) $('btnProfileVpn').onclick = async () => {
+  const inst = activeInstance();
+  if (!inst) return;
+  const res = await window.api.toggleProfileVpn(inst.instanceId);
+  if (res && res.needsConfig) openProfileModal(inst.instanceId, 'proxy');
+};
 
 if (window.api.onWalletConfirmRequest) window.api.onWalletConfirmRequest((req) => {
   const tag = '<p class="muted" style="font-size:11px;margin-top:0">Profile: ' + esc(req.profileLabel || '') + '</p>';
@@ -612,7 +648,26 @@ if (window.api.onAskDelete) {
 function parseWindscribeInput(raw) {
   const txt = String(raw || '').trim();
   if (!txt) return null;
-  if (/\[Interface\]/i.test(txt) || /PrivateKey\s*=/i.test(txt) || (/\bremote\s+\S+/i.test(txt) && /\bdev\s+tun/i.test(txt))) {
+  if (/\[Interface\]/i.test(txt) || /PrivateKey\s*=/i.test(txt) || /PublicKey\s*=/i.test(txt)) {
+    const getIni = (re) => {
+      const m = txt.match(re);
+      return m ? m[1].trim() : '';
+    };
+    return {
+      protocol: 'wireguard',
+      wireguard: {
+        privateKey: getIni(/^\s*PrivateKey\s*=\s*(.+)$/im),
+        address: getIni(/^\s*Address\s*=\s*(.+)$/im) || '10.0.0.2/32',
+        dns: getIni(/^\s*DNS\s*=\s*(.+)$/im) || '10.255.255.3',
+        mtu: getIni(/^\s*MTU\s*=\s*(\d+)$/im),
+        publicKey: getIni(/^\s*PublicKey\s*=\s*(.+)$/im),
+        presharedKey: getIni(/^\s*PresharedKey\s*=\s*(.+)$/im),
+        endpoint: getIni(/^\s*Endpoint\s*=\s*(.+)$/im),
+        allowedIps: getIni(/^\s*AllowedIPs\s*=\s*(.+)$/im) || '0.0.0.0/0',
+      },
+    };
+  }
+  if (/\bremote\s+\S+/i.test(txt) && /\bdev\s+tun/i.test(txt)) {
     return { unsupportedVpnConfig: true };
   }
   const urlMatch = txt.match(/^(socks5h?|https?|http):\/\/(?:([^:@\s]+):([^@\s]*)@)?([^:\s/]+):(\d{2,5})/i);
@@ -688,7 +743,7 @@ function openProfileModal(instanceId, activeTab) {
   let draftLabel = inst.label || '';
   let draftColor = inst.color || '#7c5cff';
   let draftIcon = inst.customIcon ? { ...inst.customIcon } : null;
-  let draftProxy = inst.proxy ? { ...inst.proxy } : { enabled: false, protocol: 'socks5', host: '', port: '', username: '', password: '' };
+  let draftProxy = inst.proxy ? { ...inst.proxy, wireguard: inst.proxy.wireguard ? { ...inst.proxy.wireguard } : {} } : { enabled: false, killSwitch: true, protocol: 'wireguard', host: '', port: '', username: '', password: '', wireguard: {} };
 
   const presetIds = Object.keys(typeof ICONS === 'object' ? ICONS : {});
 
@@ -722,24 +777,52 @@ function openProfileModal(instanceId, activeTab) {
         '<div class="icon-preset-grid">' + presetHtml + '</div>'
       ) : '');
 
+    const isWg = draftProxy.protocol === 'wireguard';
+    const wg = draftProxy.wireguard || {};
     const proxyHtml =
-      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:13px">' +
-        '<input id="pmProxyEn" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.enabled ? 'checked' : '') + ' /> Enable Windscribe / Proxy for this profile' +
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px">' +
+        '<input id="pmProxyEn" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.enabled ? 'checked' : '') + ' /> Enable Windscribe / VPN for this profile' +
       '</label>' +
-      '<div class="leak-badge">IP Leak Protection Active: WebRTC UDP leaks are disabled, SOCKS5 DNS resolves remotely, and Geolocation is blocked when proxy is enabled.</div>' +
-      '<label style="font-size:11.5px">Quick Paste Windscribe Config (SOCKS5 / HTTPS)</label>' +
-      '<textarea id="pmProxyPaste" rows="2" dir="ltr" placeholder="Paste socks5://user:pass@host:1080 or host:port:user:pass or Windscribe Hostname/Port/Username/Password"></textarea>' +
-      '<button type="button" class="ghost" id="pmParseBtn" style="width:100%;margin-bottom:8px;border:1px solid var(--line)">Parse Pasted Config</button>' +
-      '<div class="wnet-gas-grid">' +
-        '<div><label>Protocol</label><select id="pmProxyProto" style="margin:0"><option value="socks5"' + (draftProxy.protocol === 'socks5' ? ' selected' : '') + '>SOCKS5 (Recommended)</option><option value="https"' + (draftProxy.protocol === 'https' ? ' selected' : '') + '>HTTPS</option><option value="http"' + (draftProxy.protocol === 'http' ? ' selected' : '') + '>HTTP</option></select></div>' +
-        '<div><label>Port</label><input id="pmProxyPort" type="number" min="1" max="65535" placeholder="1080" value="' + esc(draftProxy.port || '') + '" /></div>' +
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:#8ee8bf">' +
+        '<input id="pmKillSwitch" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.killSwitch !== false ? 'checked' : '') + ' /> Kill Switch (block all traffic if VPN drops)' +
+      '</label>' +
+      '<div class="leak-badge">IP Leak Protection Active: WebRTC UDP leaks disabled, remote DNS through tunnel, and Geolocation blocked when VPN is active.</div>' +
+      '<label style="font-size:11.5px">Quick Paste Windscribe Config (.conf WireGuard or SOCKS5/HTTPS) or Upload .conf</label>' +
+      '<textarea id="pmProxyPaste" rows="3" dir="ltr" placeholder="Paste Windscribe WireGuard .conf ([Interface] ... [Peer] ...) or socks5://user:pass@host:1080"></textarea>' +
+      '<div style="display:flex;gap:6px;margin-bottom:8px">' +
+        '<button type="button" class="ghost" id="pmParseBtn" style="flex:1;border:1px solid var(--line)">Parse Config</button>' +
+        '<label class="ghost" style="flex:1;border:1px solid var(--line);text-align:center;padding:8px;border-radius:12px;cursor:pointer;font-size:12.5px">Load .conf File<input id="pmWgFile" type="file" accept=".conf,.txt" style="display:none" /></label>' +
       '</div>' +
-      '<label style="font-size:11px;margin-top:8px;display:block">Host / Server</label>' +
-      '<input id="pmProxyHost" dir="ltr" placeholder="e.g. socks-nl.windscribe.com" value="' + esc(draftProxy.host || '') + '" />' +
-      '<div class="wnet-gas-grid">' +
-        '<div><label>Username</label><input id="pmProxyUser" dir="ltr" value="' + esc(draftProxy.username || '') + '" /></div>' +
-        '<div><label>Password</label><input id="pmProxyPass" type="password" dir="ltr" value="' + esc(draftProxy.password || '') + '" /></div>' +
-      '</div>' +
+      '<label style="font-size:11px">Protocol</label>' +
+      '<select id="pmProxyProto">' +
+        '<option value="wireguard"' + (isWg ? ' selected' : '') + '>WireGuard (Windscribe .conf / Key)</option>' +
+        '<option value="socks5"' + (draftProxy.protocol === 'socks5' ? ' selected' : '') + '>SOCKS5 Proxy</option>' +
+        '<option value="https"' + (draftProxy.protocol === 'https' ? ' selected' : '') + '>HTTPS Proxy</option>' +
+        '<option value="http"' + (draftProxy.protocol === 'http' ? ' selected' : '') + '>HTTP Proxy</option>' +
+      '</select>' +
+      (isWg ? (
+        '<label style="font-size:11px">Interface PrivateKey</label>' +
+        '<input id="pmWgPriv" dir="ltr" placeholder="Base64 PrivateKey" value="' + esc(wg.privateKey || '') + '" />' +
+        '<label style="font-size:11px">Peer PublicKey</label>' +
+        '<input id="pmWgPub" dir="ltr" placeholder="e.g. OP+TrNDSmURBIczsP9tOHC/wDcP4kG81RVfAQvelXgM=" value="' + esc(wg.publicKey || '') + '" />' +
+        '<label style="font-size:11px">Peer Endpoint (host:port)</label>' +
+        '<input id="pmWgEndpoint" dir="ltr" placeholder="e.g. 1.2.3.4:443 or host.whiskergalaxy.com:65142" value="' + esc(wg.endpoint || '') + '" />' +
+        '<div class="wnet-gas-grid">' +
+          '<div><label>Interface Address</label><input id="pmWgAddr" dir="ltr" placeholder="10.0.0.2/32" value="' + esc(wg.address || '') + '" /></div>' +
+          '<div><label>DNS</label><input id="pmWgDns" dir="ltr" placeholder="10.255.255.3" value="' + esc(wg.dns || '') + '" /></div>' +
+        '</div>' +
+        '<label style="font-size:11px;margin-top:6px;display:block">PresharedKey (optional)</label>' +
+        '<input id="pmWgPsk" dir="ltr" placeholder="Optional PresharedKey" value="' + esc(wg.presharedKey || '') + '" />'
+      ) : (
+        '<div class="wnet-gas-grid">' +
+          '<div><label>Host / Server</label><input id="pmProxyHost" dir="ltr" placeholder="socks-nl.windscribe.com" value="' + esc(draftProxy.host || '') + '" /></div>' +
+          '<div><label>Port</label><input id="pmProxyPort" type="number" min="1" max="65535" placeholder="1080" value="' + esc(draftProxy.port || '') + '" /></div>' +
+        '</div>' +
+        '<div class="wnet-gas-grid" style="margin-top:6px">' +
+          '<div><label>Username</label><input id="pmProxyUser" dir="ltr" value="' + esc(draftProxy.username || '') + '" /></div>' +
+          '<div><label>Password</label><input id="pmProxyPass" type="password" dir="ltr" value="' + esc(draftProxy.password || '') + '" /></div>' +
+        '</div>'
+      )) +
       '<button type="button" class="ghost" id="pmTestIp" style="width:100%;margin-top:10px;border:1px solid var(--line)">Test IP / Check Leak</button>' +
       '<p id="pmProxyStatus" class="muted" style="font-size:11.5px;margin:6px 0 0"></p>';
 
@@ -762,14 +845,29 @@ function openProfileModal(instanceId, activeTab) {
       if ($('pmColor')) draftColor = $('pmColor').value;
       if ($('pmIconEmoji')) draftIcon = { type: 'emoji', value: $('pmIconEmoji').value.trim() };
       if ($('pmProxyEn')) {
+        const proto = $('pmProxyProto').value;
         draftProxy = {
+          ...draftProxy,
           enabled: $('pmProxyEn').checked,
-          protocol: $('pmProxyProto').value,
-          host: $('pmProxyHost').value.trim(),
-          port: $('pmProxyPort').value.trim(),
-          username: $('pmProxyUser').value,
-          password: $('pmProxyPass').value,
+          killSwitch: $('pmKillSwitch') ? $('pmKillSwitch').checked : true,
+          protocol: proto,
         };
+        if (proto === 'wireguard') {
+          draftProxy.wireguard = {
+            ...(draftProxy.wireguard || {}),
+            privateKey: $('pmWgPriv') ? $('pmWgPriv').value.trim() : '',
+            publicKey: $('pmWgPub') ? $('pmWgPub').value.trim() : '',
+            endpoint: $('pmWgEndpoint') ? $('pmWgEndpoint').value.trim() : '',
+            address: $('pmWgAddr') ? $('pmWgAddr').value.trim() : '',
+            dns: $('pmWgDns') ? $('pmWgDns').value.trim() : '',
+            presharedKey: $('pmWgPsk') ? $('pmWgPsk').value.trim() : '',
+          };
+        } else {
+          draftProxy.host = $('pmProxyHost') ? $('pmProxyHost').value.trim() : '';
+          draftProxy.port = $('pmProxyPort') ? $('pmProxyPort').value.trim() : '';
+          draftProxy.username = $('pmProxyUser') ? $('pmProxyUser').value : '';
+          draftProxy.password = $('pmProxyPass') ? $('pmProxyPass').value : '';
+        }
       }
     };
 
@@ -807,17 +905,30 @@ function openProfileModal(instanceId, activeTab) {
         };
       });
     } else {
-      $('pmParseBtn').onclick = () => {
-        const parsed = parseWindscribeInput($('pmProxyPaste').value);
-        if (!parsed) { $('pmErr').textContent = 'Could not parse config. Enter Host and Port manually or paste socks5://user:pass@host:port'; return; }
+      $('pmProxyProto').onchange = () => {
+        syncDraftFromDom();
+        draftProxy.protocol = $('pmProxyProto').value;
+        renderBody();
+      };
+      const applyParsedConfig = (rawText) => {
+        const parsed = parseWindscribeInput(rawText);
+        if (!parsed) { $('pmErr').textContent = 'Could not parse config. Check format or enter fields manually.'; return; }
         if (parsed.unsupportedVpnConfig) {
-          $('pmErr').textContent = 'WireGuard/OpenVPN tunnel files cannot run inside a single profile tab. Use Windscribe Proxy Config Generator (SOCKS5 / HTTPS) instead.';
+          $('pmErr').textContent = 'OpenVPN (.ovpn) requires a system-wide TUN driver. Use Windscribe WireGuard (.conf) or SOCKS5/HTTPS Proxy instead.';
           return;
         }
         $('pmErr').textContent = '';
-        draftProxy = { enabled: true, ...parsed };
+        draftProxy = { ...draftProxy, enabled: true, killSwitch: true, ...parsed };
         renderBody();
       };
+      $('pmParseBtn').onclick = () => applyParsedConfig($('pmProxyPaste').value);
+      if ($('pmWgFile')) {
+        $('pmWgFile').onchange = async (e) => {
+          const f = e.target.files && e.target.files[0];
+          if (!f) return;
+          applyParsedConfig(await f.text());
+        };
+      }
       $('pmTestIp').onclick = async () => {
         syncDraftFromDom();
         $('pmProxyStatus').textContent = 'Saving and testing IP...';
@@ -850,7 +961,10 @@ function openProfileModal(instanceId, activeTab) {
 }
 
 if (window.api.onAskEditProfile) {
-  window.api.onAskEditProfile((instanceId) => openProfileModal(instanceId, 'general'));
+  window.api.onAskEditProfile((arg) => {
+    if (typeof arg === 'string') openProfileModal(arg, 'general');
+    else if (arg && arg.instanceId) openProfileModal(arg.instanceId, arg.tab || 'general');
+  });
 }
 
 function showUpdateToast(data) {
@@ -1021,6 +1135,7 @@ async function loadActivityForActive() {
 }
 async function openActivityPanel() {
   if (!activeInstance()) return;
+  closeWalletPopup();
   actOpen = true;
   $('activityPanel').classList.remove('hidden');
   $('btnWalletActivity').classList.add('open'); $('btnWalletActivity').classList.remove('has-alert');
@@ -1032,7 +1147,9 @@ function closeActivityPanel() {
   actOpen = false;
   $('activityPanel').classList.add('hidden');
   $('btnWalletActivity').classList.remove('open');
-  window.api.setRightPanel(0);
+  if (!$('walletPopup') || $('walletPopup').classList.contains('hidden')) {
+    window.api.setRightPanel(0);
+  }
 }
 async function refreshActivityButton() {
   const btn = $('btnWalletActivity'); if (!btn) return;

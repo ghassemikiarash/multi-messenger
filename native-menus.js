@@ -2,7 +2,7 @@ const { ipcMain, Menu } = require('electron');
 
 module.exports = function attachNativeMenus(getCtx) {
   ipcMain.on('account-menu', (_e, instanceId) => {
-    const { state, mainWindow, saveStateSoon, moveInstance } = getCtx();
+    const { state, mainWindow, saveStateSoon, moveInstance, toggleProfileVpn } = getCtx();
     const inst = state.instances.find((i) => i.instanceId === instanceId);
     if (!inst || !mainWindow) return;
     const folderItems = (state.folders || []).map((f) => ({
@@ -16,10 +16,18 @@ module.exports = function attachNativeMenus(getCtx) {
         getCtx().refresh();
       },
     }));
+    const vpnOn = !!(inst.proxy && inst.proxy.enabled);
     Menu.buildFromTemplate([
       { label: inst.label, enabled: false },
       { type: 'separator' },
-      { label: 'Edit Profile (Icon & Proxy)...', click: () => mainWindow.webContents.send('ask-edit-profile', instanceId) },
+      { label: 'Edit Profile (Icon & VPN)...', click: () => mainWindow.webContents.send('ask-edit-profile', instanceId) },
+      {
+        label: vpnOn ? 'Turn VPN OFF' : 'Turn VPN ON',
+        click: () => {
+          if (inst.proxy && toggleProfileVpn) toggleProfileVpn(instanceId);
+          else mainWindow.webContents.send('ask-edit-profile', { instanceId, tab: 'proxy' });
+        },
+      },
       { label: 'Rename', click: () => mainWindow.webContents.send('ask-rename', { type: 'instance', id: instanceId, value: inst.label }) },
       { type: 'separator' },
       { label: 'Move Up', click: () => { if (moveInstance) moveInstance(instanceId, -1); } },

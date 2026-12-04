@@ -57,11 +57,6 @@ html, body {
 }
 .nav-list::-webkit-scrollbar { width: 0; }
 
-@keyframes navItemIn {
-  from { opacity: 0; transform: translateX(-10px) scale(0.88); }
-  to { opacity: 1; transform: translateX(0) scale(1); }
-}
-
 .service-btn, .folder-btn, .icon-btn {
   width: 46px;
   height: 46px;
@@ -73,53 +68,36 @@ html, body {
   color: #fff;
   position: relative;
   flex-shrink: 0;
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-              border-radius 0.24s cubic-bezier(0.22, 1, 0.36, 1),
-              box-shadow 0.24s ease,
-              background 0.2s ease,
-              opacity 0.2s ease;
+  transition: border-radius 0.14s ease, background 0.14s ease;
 }
 .nav-item-wrap {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  animation: navItemIn 0.25s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.service-btn svg { width: 22px; height: 22px; transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
-.service-btn:hover, .folder-btn:hover, .icon-btn:hover {
-  transform: translateY(-2px) scale(1.06);
-  border-radius: 13px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
-}
-.service-btn:hover svg { transform: scale(1.08); }
-.service-btn:active, .folder-btn:active, .icon-btn:active {
-  transform: scale(0.93);
-}
+.service-btn svg { width: 22px; height: 22px; }
+.service-btn:hover, .folder-btn:hover { border-radius: 12px; }
 .service-btn.active {
   outline: 2px solid #fff;
-  border-radius: 13px;
-  box-shadow: 0 0 0 4px rgba(124, 92, 255, 0.38), 0 8px 20px rgba(0, 0, 0, 0.45);
+  border-radius: 12px;
 }
-.service-btn.active::before {
+.service-btn.drop-target::after, .folder-btn.drop-target::after {
   content: "";
   position: absolute;
-  left: -12px;
-  top: 10px;
-  bottom: 10px;
-  width: 4px;
-  border-radius: 0 4px 4px 0;
-  background: #fff;
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.7);
-}
-.service-btn.drop-target, .folder-btn.drop-target {
-  outline: 2px dashed var(--accent);
-  transform: scale(1.1);
+  top: -6px;
+  left: -4px;
+  right: -4px;
+  height: 3px;
+  border-radius: 3px;
+  background: #ffffff;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+  z-index: 5;
 }
 .icon-btn.active-mode {
   background: var(--accent);
   color: #fff;
-  box-shadow: 0 0 14px rgba(124, 92, 255, 0.5);
 }
 .custom-icon-img {
   width: 100%;
@@ -142,14 +120,12 @@ html, body {
   border-radius: 50%;
   background: #3ecf8e;
   border: 2px solid #0f1115;
-  box-shadow: 0 0 6px rgba(62, 207, 142, 0.8);
   pointer-events: none;
 }
 .reorder-controls {
   display: flex;
   gap: 2px;
   margin-top: 3px;
-  animation: navItemIn 0.18s ease-out both;
 }
 .reorder-mini {
   width: 22px;
@@ -164,9 +140,8 @@ html, body {
   display: grid;
   place-items: center;
   padding: 0;
-  transition: background 0.15s ease, transform 0.15s ease;
 }
-.reorder-mini:hover { background: var(--accent); border-color: var(--accent); transform: scale(1.08); }
+.reorder-mini:hover { background: var(--accent); border-color: var(--accent); }
 .folder-btn { background: #222737; font-size: 12px; color: var(--muted); }
 .folder-items { display: flex; flex-direction: column; gap: 8px; align-items: center; }
 
@@ -487,20 +462,39 @@ select {
 
 .wallet-popup {
   position: fixed;
-  top: 84px;
-  right: 20px;
+  top: var(--toolbar-h, 112px);
+  right: 0;
+  bottom: 0;
   width: 350px;
-  max-height: 76vh;
   overflow-y: auto;
   background: var(--bg2);
-  border: 1px solid var(--line);
-  border-radius: 16px;
+  border-left: 1px solid var(--line);
   padding: 16px;
-  z-index: 45;
-  box-shadow: 0 20px 60px rgba(0,0,0,.5);
+  z-index: 35;
   direction: ltr;
   text-align: left;
   font-size: 13px;
+}
+.vpn-btn {
+  width: auto !important;
+  padding: 0 10px !important;
+  font-size: 11.5px !important;
+  font-weight: 600;
+  gap: 4px;
+  display: inline-flex;
+  align-items: center;
+  background: #1c212c;
+  color: var(--muted);
+}
+.vpn-btn.on {
+  background: rgba(62, 207, 142, 0.16);
+  color: #3ecf8e;
+  border: 1px solid rgba(62, 207, 142, 0.45);
+}
+.vpn-btn.blocked {
+  background: rgba(255, 93, 115, 0.16);
+  color: #ff6b81;
+  border: 1px solid rgba(255, 93, 115, 0.45);
 }
 .wallet-popup h4 { margin: 0 0 6px; font-size: 14px; }
 .wallet-popup input, .wallet-popup select { width: 100%; margin: 0 0 8px; padding: 8px 10px; background: #0f1115; border: 1px solid var(--line); border-radius: 10px; color: var(--text); font-size: 12.5px; }

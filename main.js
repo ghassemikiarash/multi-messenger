@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const net = require('net');
 const attachNativeMenus = require('./native-menus');
 const { createWallet, resolveConfirm } = require('./wallet');
 
@@ -34,18 +35,149 @@ const blockedPartitions = new Set();
 const headerPartitions = new Set();
 const permissionPartitions = new Set();
 const proxyAuthByPartition = new Map();
+const wireproxyProcs = new Map(); // instanceId -> { proc, port, confPath }
+const vpnRuntimeStatus = {}; // instanceId -> 'off' | 'connected' | 'blocked' | 'error'
 let pendingBlockerViews = [];
+
+function getWireproxyPath() {
+  const resPath = path.join(process.resourcesPath || '', 'bin', 'wireproxy.exe');
+  if (fs.existsSync(resPath)) return resPath;
+  const devPath = path.join(__dirname, 'bin', 'wireproxy.exe');
+  if (fs.existsSync(devPath)) return devPath;
+  return null;
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && addr.port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function stopWireproxy(instanceId) {
+  const entry = wireproxyProcs.get(instanceId);
+  if (entry) {
+    wireproxyProcs.delete(instanceId);
+    try { if (entry.proc && !entry.proc.killed) entry.proc.kill(); } catch {}
+    try { if (entry.confPath && fs.existsSync(entry.confPath)) fs.unlinkSync(entry.confPath); } catch {}
+  }
+}
+
+function stopAllWireproxies() {
+  for (const id of Array.from(wireproxyProcs.keys())) stopWireproxy(id);
+}
+
+function buildWireproxyIni(wg, localPort) {
+  const lines = [
+    '[Interface]',
+    'PrivateKey = ' + String(wg.privateKey || '').trim(),
+    'Address = ' + String(wg.address || '10.0.0.2/32').trim(),
+  ];
+  if (wg.dns && String(wg.dns).trim()) lines.push('DNS = ' + String(wg.dns).trim());
+  if (wg.mtu && Number(wg.mtu) > 0) lines.push('MTU = ' + Number(wg.mtu));
+  lines.push(
+    '',
+    '[Peer]',
+    'PublicKey = ' + String(wg.publicKey || '').trim()
+  );
+  if (wg.presharedKey && String(wg.presharedKey).trim()) {
+    lines.push('PresharedKey = ' + String(wg.presharedKey).trim());
+  }
+  lines.push(
+    'Endpoint = ' + String(wg.endpoint || '').trim(),
+    'AllowedIPs = ' + (wg.allowedIps && String(wg.allowedIps).trim() ? String(wg.allowedIps).trim() : '0.0.0.0/0'),
+    'PersistentKeepalive = 25',
+    '',
+    '[Socks5]',
+    'BindAddress = 127.0.0.1:' + localPort,
+    ''
+  );
+  return lines.join('\n');
+}
+
+async function engageKillSwitch(ses, instanceId) {
+  try {
+    await ses.closeAllConnections().catch(() => {});
+    await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:1', proxyBypassRules: '' });
+  } catch {}
+  vpnRuntimeStatus[instanceId] = 'blocked';
+  sendUi();
+}
 
 async function applyProxyToInstance(inst) {
   if (!inst || !inst.instanceId) return;
   const partition = 'persist:' + inst.instanceId;
   const ses = session.fromPartition(partition);
   const p = inst.proxy;
+  stopWireproxy(inst.instanceId);
   try {
-    if (p && p.enabled && p.host && p.port) {
+    if (!p || !p.enabled) {
+      proxyAuthByPartition.delete(partition);
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({ mode: 'direct' });
+      vpnRuntimeStatus[inst.instanceId] = 'off';
+      return;
+    }
+
+    if (p.protocol === 'wireguard') {
+      const wg = p.wireguard || {};
+      const wpBin = getWireproxyPath();
+      if (!wpBin || !wg.privateKey || !wg.publicKey || !wg.endpoint) {
+        if (p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
+        else vpnRuntimeStatus[inst.instanceId] = 'error';
+        return;
+      }
+      const localPort = await findFreePort();
+      const confPath = path.join(userDataPath, 'wg-' + inst.instanceId + '.conf');
+      fs.writeFileSync(confPath, buildWireproxyIni(wg, localPort), 'utf-8');
+      const proc = spawn(wpBin, ['-c', confPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      wireproxyProcs.set(inst.instanceId, { proc, port: localPort, confPath });
+
+      let earlyExited = false;
+      proc.on('exit', () => {
+        const cur = wireproxyProcs.get(inst.instanceId);
+        if (cur && cur.proc === proc) {
+          wireproxyProcs.delete(inst.instanceId);
+          earlyExited = true;
+          const latestInst = state.instances.find((x) => x.instanceId === inst.instanceId);
+          if (latestInst && latestInst.proxy && latestInst.proxy.enabled && latestInst.proxy.killSwitch) {
+            engageKillSwitch(ses, inst.instanceId);
+          } else {
+            vpnRuntimeStatus[inst.instanceId] = 'error';
+            sendUi();
+          }
+        }
+      });
+
+      await new Promise((r) => setTimeout(r, 350));
+      if (earlyExited || !wireproxyProcs.has(inst.instanceId)) {
+        if (p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
+        else vpnRuntimeStatus[inst.instanceId] = 'error';
+        return;
+      }
+      proxyAuthByPartition.delete(partition);
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({
+        proxyRules: 'socks5://127.0.0.1:' + localPort,
+        proxyBypassRules: '',
+      });
+      vpnRuntimeStatus[inst.instanceId] = 'connected';
+      return;
+    }
+
+    if (p.host && p.port) {
       const proto = ['socks5', 'https', 'http'].includes(p.protocol) ? p.protocol : 'socks5';
       const port = Number(p.port);
-      if (!Number.isInteger(port) || port <= 0 || port > 65535) return;
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        if (p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
+        return;
+      }
       proxyAuthByPartition.set(partition, {
         username: String(p.username || ''),
         password: String(p.password || ''),
@@ -55,13 +187,19 @@ async function applyProxyToInstance(inst) {
         proxyRules: proto + '://' + String(p.host).trim() + ':' + port,
         proxyBypassRules: '',
       });
+      vpnRuntimeStatus[inst.instanceId] = 'connected';
+    } else if (p.killSwitch) {
+      await engageKillSwitch(ses, inst.instanceId);
     } else {
       proxyAuthByPartition.delete(partition);
       await ses.closeAllConnections().catch(() => {});
       await ses.setProxy({ mode: 'direct' });
+      vpnRuntimeStatus[inst.instanceId] = 'off';
     }
   } catch (e) {
     console.error('applyProxyToInstance error:', e && e.message);
+    if (p && p.enabled && p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
+    else vpnRuntimeStatus[inst.instanceId] = 'error';
   }
 }
 
@@ -537,6 +675,7 @@ function sendUi() {
     settings: state.settings,
     bookmarks: state.bookmarks,
     audio: audioState,
+    vpnStatus: vpnRuntimeStatus,
     lockEnabled: !!loadLock().enabled,
   });
 }
@@ -599,6 +738,7 @@ function setupIpc() {
     settings: state.settings,
     bookmarks: state.bookmarks,
     audio: audioState,
+    vpnStatus: vpnRuntimeStatus,
     lockEnabled: !!loadLock().enabled,
   }));
   ipcMain.on('switch-instance', (_e, id) => { if (typeof id === 'string') switchTo(id); });
@@ -660,6 +800,7 @@ function setupIpc() {
         delete tabLastUsed[key];
       }
     }
+    stopWireproxy(instanceId);
     walletManager.delete(instanceId);
     try { fs.rmSync(path.join(userDataPath, 'wallets', instanceId), { recursive: true, force: true }); } catch {}
     state.instances = state.instances.filter((i) => i.instanceId !== instanceId);
@@ -824,13 +965,34 @@ function setupIpc() {
     }
     if (payload.proxy !== undefined) {
       const p = payload.proxy;
-      if (p && p.host && p.port) {
+      if (p && p.protocol === 'wireguard') {
+        const wg = p.wireguard || {};
+        if (p.enabled && (!wg.privateKey || !wg.publicKey || !wg.endpoint)) {
+          return { ok: false, error: 'WireGuard requires PrivateKey, PublicKey, and Endpoint' };
+        }
+        inst.proxy = {
+          enabled: !!p.enabled,
+          killSwitch: p.killSwitch !== false,
+          protocol: 'wireguard',
+          wireguard: {
+            privateKey: String(wg.privateKey || '').trim(),
+            address: String(wg.address || '10.0.0.2/32').trim(),
+            dns: String(wg.dns || '10.255.255.3').trim(),
+            mtu: wg.mtu ? Number(wg.mtu) : '',
+            publicKey: String(wg.publicKey || '').trim(),
+            presharedKey: String(wg.presharedKey || '').trim(),
+            endpoint: String(wg.endpoint || '').trim(),
+            allowedIps: String(wg.allowedIps || '0.0.0.0/0').trim(),
+          },
+        };
+      } else if (p && p.host && p.port) {
         const port = Number(p.port);
         if (!Number.isInteger(port) || port <= 0 || port > 65535) {
           return { ok: false, error: 'Proxy port must be between 1 and 65535' };
         }
         inst.proxy = {
           enabled: !!p.enabled,
+          killSwitch: p.killSwitch !== false,
           protocol: ['socks5', 'https', 'http'].includes(p.protocol) ? p.protocol : 'socks5',
           host: String(p.host).trim().slice(0, 255),
           port,
@@ -845,6 +1007,16 @@ function setupIpc() {
     saveStateSoon();
     sendUi();
     return { ok: true };
+  });
+  ipcMain.handle('toggle-profile-vpn', async (_e, instanceId) => {
+    const inst = state.instances.find((i) => i.instanceId === instanceId);
+    if (!inst) return { ok: false, error: 'Profile not found' };
+    if (!inst.proxy) return { ok: false, needsConfig: true };
+    inst.proxy.enabled = !inst.proxy.enabled;
+    await applyProxyToInstance(inst);
+    saveStateSoon();
+    sendUi();
+    return { ok: true, enabled: inst.proxy.enabled, status: vpnRuntimeStatus[instanceId] || 'off' };
   });
   ipcMain.handle('test-profile-proxy', async (_e, instanceId) => {
     const inst = state.instances.find((i) => i.instanceId === instanceId);
@@ -1119,7 +1291,21 @@ app.whenReady().then(() => {
     if (inst.proxy && inst.proxy.enabled) applyProxyToInstance(inst);
   });
   setupIpc();
-  attachNativeMenus(() => ({ state, mainWindow, refresh: sendUi, saveStateSoon, moveInstance }));
+  attachNativeMenus(() => ({
+    state,
+    mainWindow,
+    refresh: sendUi,
+    saveStateSoon,
+    moveInstance,
+    toggleProfileVpn: async (instanceId) => {
+      const inst = state.instances.find((i) => i.instanceId === instanceId);
+      if (!inst || !inst.proxy) return;
+      inst.proxy.enabled = !inst.proxy.enabled;
+      await applyProxyToInstance(inst);
+      saveStateSoon();
+      sendUi();
+    },
+  }));
   createWindow();
   initAdblock();
   setInterval(sleepInactiveTabs, 60 * 1000);
@@ -1152,6 +1338,6 @@ app.whenReady().then(() => {
   }, 4000);
 });
 
-app.on('before-quit', () => saveStateNow());
+app.on('before-quit', () => { stopAllWireproxies(); saveStateNow(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });

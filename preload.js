@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('api', {
   removeInstance: (id) => ipcRenderer.send('remove-instance', id),
   renameInstance: (instanceId, label) => ipcRenderer.send('rename-instance', { instanceId, label }),
   updateProfile: (payload) => ipcRenderer.invoke('update-profile', payload),
+  toggleProfileVpn: (instanceId) => ipcRenderer.invoke('toggle-profile-vpn', instanceId),
   moveInstance: (instanceId, direction) => ipcRenderer.send('move-instance', { instanceId, direction }),
   testProfileProxy: (instanceId) => ipcRenderer.invoke('test-profile-proxy', instanceId),
   createFolder: (name) => ipcRenderer.send('create-folder', name),
