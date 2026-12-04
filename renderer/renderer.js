@@ -778,9 +778,9 @@ if (window.api.onAskDelete) {
 }
 
 function parseWindscribeInput(raw) {
-  const txt = String(raw || '').trim();
+  const txt = String(raw || '').replace(/[\u200B-\u200F\uFEFF]/g, '').replace(/\r\n/g, '\n').trim();
   if (!txt) return null;
-  if (/\[Interface\]/i.test(txt) || /PrivateKey\s*=/i.test(txt) || /PublicKey\s*=/i.test(txt)) {
+  if (/\[Interface\]/i.test(txt) || /PrivateKey\s*[:=]/i.test(txt) || /PublicKey\s*[:=]/i.test(txt)) {
     const getIni = (re) => {
       const m = txt.match(re);
       return m ? m[1].trim() : '';
@@ -788,14 +788,14 @@ function parseWindscribeInput(raw) {
     return {
       protocol: 'wireguard',
       wireguard: {
-        privateKey: getIni(/^\s*PrivateKey\s*=\s*(.+)$/im),
-        address: getIni(/^\s*Address\s*=\s*(.+)$/im) || '10.0.0.2/32',
-        dns: getIni(/^\s*DNS\s*=\s*(.+)$/im) || '10.255.255.3',
-        mtu: getIni(/^\s*MTU\s*=\s*(\d+)$/im),
-        publicKey: getIni(/^\s*PublicKey\s*=\s*(.+)$/im),
-        presharedKey: getIni(/^\s*PresharedKey\s*=\s*(.+)$/im),
-        endpoint: getIni(/^\s*Endpoint\s*=\s*(.+)$/im),
-        allowedIps: getIni(/^\s*AllowedIPs\s*=\s*(.+)$/im) || '0.0.0.0/0',
+        privateKey: getIni(/^\s*PrivateKey\s*[:=]\s*(.+)$/im),
+        address: getIni(/^\s*Address\s*[:=]\s*(.+)$/im) || '10.0.0.2/32',
+        dns: getIni(/^\s*DNS\s*[:=]\s*(.+)$/im) || '10.255.255.3',
+        mtu: getIni(/^\s*MTU\s*[:=]\s*(\d+)$/im),
+        publicKey: getIni(/^\s*PublicKey\s*[:=]\s*(.+)$/im),
+        presharedKey: getIni(/^\s*PresharedKey\s*[:=]\s*(.+)$/im),
+        endpoint: getIni(/^\s*Endpoint\s*[:=]\s*(.+)$/im),
+        allowedIps: getIni(/^\s*AllowedIPs\s*[:=]\s*(.+)$/im) || '0.0.0.0/0',
       },
     };
   }
@@ -1155,13 +1155,35 @@ function openProfileModal(instanceId, activeTab) {
         renderBody();
       };
       const applyParsedConfig = (rawText) => {
+        if (!String(rawText || '').trim()) {
+          $('pmErr').textContent = 'Paste a config or link in the Quick Import box first.';
+          return false;
+        }
         const parsed = parseWindscribeInput(rawText);
-        if (!parsed) { $('pmErr').textContent = 'Could not parse config. Check format or enter fields manually.'; return; }
+        if (!parsed) { $('pmErr').textContent = 'Could not parse config. Check format or enter fields manually.'; return false; }
         $('pmErr').textContent = '';
         draftProxy = { ...draftProxy, enabled: true, killSwitch: true, autoMatchIp: true, ...parsed };
         renderBody();
+        return true;
       };
       $('pmParseBtn').onclick = () => applyParsedConfig($('pmProxyPaste').value);
+      if ($('pmProxyPaste')) {
+        $('pmProxyPaste').addEventListener('paste', () => {
+          setTimeout(() => {
+            const val = $('pmProxyPaste') && $('pmProxyPaste').value;
+            if (val && parseWindscribeInput(val)) applyParsedConfig(val);
+          }, 20);
+        });
+      }
+      if ($('pmWgPriv')) {
+        $('pmWgPriv').addEventListener('paste', (e) => {
+          const clip = (e.clipboardData && e.clipboardData.getData('text')) || '';
+          if (/\[Interface\]/i.test(clip) || /PublicKey\s*[:=]/i.test(clip)) {
+            e.preventDefault();
+            applyParsedConfig(clip);
+          }
+        });
+      }
       if ($('pmWgFile')) {
         $('pmWgFile').onchange = async (e) => {
           const f = e.target.files && e.target.files[0];
@@ -1170,7 +1192,12 @@ function openProfileModal(instanceId, activeTab) {
         };
       }
       $('pmTestIp').onclick = async () => {
-        syncDraftFromDom();
+        if ($('pmProxyPaste') && $('pmProxyPaste').value.trim()) {
+          const parsed = parseWindscribeInput($('pmProxyPaste').value);
+          if (parsed) draftProxy = { ...draftProxy, enabled: true, killSwitch: true, autoMatchIp: true, ...parsed };
+        } else {
+          syncDraftFromDom();
+        }
         $('pmProxyStatus').textContent = 'Connecting, syncing TZ/Geo/Locale & testing IP...';
         const saveRes = await window.api.updateProfile({ instanceId, proxy: draftProxy });
         if (!saveRes.ok) { $('pmErr').textContent = saveRes.error || 'Invalid proxy'; return; }
@@ -1184,7 +1211,13 @@ function openProfileModal(instanceId, activeTab) {
     }
 
     $('pmSave').onclick = async () => {
-      syncDraftFromDom();
+      if ($('pmProxyPaste') && $('pmProxyPaste').value.trim()) {
+        const parsed = parseWindscribeInput($('pmProxyPaste').value);
+        if (parsed) draftProxy = { ...draftProxy, enabled: true, killSwitch: true, autoMatchIp: true, ...parsed };
+        else syncDraftFromDom();
+      } else {
+        syncDraftFromDom();
+      }
       const res = await window.api.updateProfile({
         instanceId,
         label: draftLabel,

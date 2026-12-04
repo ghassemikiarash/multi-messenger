@@ -290,7 +290,7 @@ async function applyProxyToInstanceInner(inst) {
         }
       });
 
-      const ready = await vpn.waitForPort(localPort, 4000);
+      const ready = await vpn.waitForPort(localPort, 8000);
       if (!ready || !vpnProcs.has(inst.instanceId)) {
         stopVpnTunnel(inst.instanceId);
         return handleTunnelFailure(wgErr.trim() || 'WireGuard tunnel failed to start');
