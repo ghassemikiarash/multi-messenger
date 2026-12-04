@@ -110,7 +110,11 @@ function renderSidebar() {
       const dot = document.createElement('span'); dot.className = 'audio-dot'; dot.textContent = '\uD83D\uDD0A'; btn.appendChild(dot);
     }
     if (inst.proxy && inst.proxy.enabled) {
-      const pdot = document.createElement('span'); pdot.className = 'proxy-dot'; pdot.title = 'Windscribe / Proxy active'; btn.appendChild(pdot);
+      const st = (ui.vpnStatus && ui.vpnStatus[inst.instanceId]) || 'connected';
+      const pdot = document.createElement('span');
+      pdot.className = 'proxy-dot' + (st === 'blocked' || st === 'error' ? ' blocked' : (st === 'connecting' ? ' connecting' : ''));
+      pdot.title = 'VPN: ' + st.toUpperCase();
+      btn.appendChild(pdot);
     }
     btn.onclick = () => window.api.switchInstance(inst.instanceId);
     btn.oncontextmenu = (e) => {
@@ -306,15 +310,32 @@ function renderToolbar() {
   const vpnBtn = $('btnProfileVpn');
   if (vpnBtn && inst) {
     const st = (ui.vpnStatus && ui.vpnStatus[inst.instanceId]) || (inst.proxy && inst.proxy.enabled ? 'connected' : 'off');
-    vpnBtn.classList.remove('on', 'blocked');
+    const geo = ui.vpnGeo && ui.vpnGeo[inst.instanceId];
+    const err = ui.vpnError && ui.vpnError[inst.instanceId];
+    const protoTag = { wireguard: 'WG', v2ray: 'V2RAY', openvpn: 'OVPN', ikev2: 'IKEv2', socks5: 'SOCKS5', https: 'HTTPS', http: 'HTTP' };
+    const tag = (inst.proxy && protoTag[inst.proxy.protocol]) || 'VPN';
+    vpnBtn.classList.remove('on', 'off', 'connecting', 'blocked', 'error');
     if (st === 'blocked') {
       vpnBtn.classList.add('blocked');
       vpnBtn.textContent = 'VPN: BLOCKED';
-    } else if (inst.proxy && inst.proxy.enabled) {
+      vpnBtn.title = (err || 'Kill Switch active') + '\nLeft-click: Toggle | Right-click: Edit VPN';
+    } else if (st === 'error') {
+      vpnBtn.classList.add('error');
+      vpnBtn.textContent = 'VPN: ERROR';
+      vpnBtn.title = (err || 'Connection error') + '\nLeft-click: Toggle | Right-click: Edit VPN';
+    } else if (st === 'connecting') {
+      vpnBtn.classList.add('connecting');
+      vpnBtn.textContent = tag + ': CONNECTING...';
+      vpnBtn.title = 'Connecting...\nLeft-click: Cancel/Toggle | Right-click: Edit VPN';
+    } else if (inst.proxy && inst.proxy.enabled && st === 'connected') {
       vpnBtn.classList.add('on');
-      vpnBtn.textContent = inst.proxy.protocol === 'wireguard' ? 'WG: ON' : 'VPN: ON';
+      const cc = geo && geo.countryCode ? ' · ' + geo.countryCode : '';
+      vpnBtn.textContent = tag + ': ON' + cc;
+      vpnBtn.title = (geo ? ('Connected: ' + geo.ip + ' (' + [geo.city, geo.countryCode].filter(Boolean).join(', ') + ') | TZ: ' + (geo.timezone || '-')) : 'VPN Connected') + '\nLeft-click: Turn OFF | Right-click: Edit VPN';
     } else {
+      vpnBtn.classList.add('off');
       vpnBtn.textContent = 'VPN: OFF';
+      vpnBtn.title = 'Disconnected\nLeft-click: Turn ON | Right-click: Edit VPN';
     }
   }
   if (!$('addressBar')) return;
@@ -571,12 +592,19 @@ document.addEventListener('click', (e) => {
 });
 
 if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); toggleWalletPopup(); };
-if ($('btnProfileVpn')) $('btnProfileVpn').onclick = async () => {
-  const inst = activeInstance();
-  if (!inst) return;
-  const res = await window.api.toggleProfileVpn(inst.instanceId);
-  if (res && res.needsConfig) openProfileModal(inst.instanceId, 'proxy');
-};
+if ($('btnProfileVpn')) {
+  $('btnProfileVpn').onclick = async () => {
+    const inst = activeInstance();
+    if (!inst) return;
+    const res = await window.api.toggleProfileVpn(inst.instanceId);
+    if (res && res.needsConfig) openProfileModal(inst.instanceId, 'proxy');
+  };
+  $('btnProfileVpn').oncontextmenu = (e) => {
+    e.preventDefault();
+    const inst = activeInstance();
+    if (inst) openProfileModal(inst.instanceId, 'proxy');
+  };
+}
 
 if (window.api.onWalletConfirmRequest) window.api.onWalletConfirmRequest((req) => {
   const tag = '<p class="muted" style="font-size:11px;margin-top:0">Profile: ' + esc(req.profileLabel || '') + '</p>';
@@ -667,8 +695,17 @@ function parseWindscribeInput(raw) {
       },
     };
   }
-  if (/\bremote\s+\S+/i.test(txt) && /\bdev\s+tun/i.test(txt)) {
-    return { unsupportedVpnConfig: true };
+  if (/^(vless|vmess|trojan|ss):\/\//i.test(txt) || (txt.startsWith('{') && txt.includes('outbounds'))) {
+    return {
+      protocol: 'v2ray',
+      v2ray: { config: txt, dns: '1.1.1.1' },
+    };
+  }
+  if (/\bremote\s+\S+/i.test(txt) && (/\bdev\s+tun/i.test(txt) || /\bclient\b/i.test(txt) || /<ca>/i.test(txt))) {
+    return {
+      protocol: 'openvpn',
+      openvpn: { ovpnConfig: txt, username: '', password: '' },
+    };
   }
   const urlMatch = txt.match(/^(socks5h?|https?|http):\/\/(?:([^:@\s]+):([^@\s]*)@)?([^:\s/]+):(\d{2,5})/i);
   if (urlMatch) {
@@ -743,7 +780,29 @@ function openProfileModal(instanceId, activeTab) {
   let draftLabel = inst.label || '';
   let draftColor = inst.color || '#7c5cff';
   let draftIcon = inst.customIcon ? { ...inst.customIcon } : null;
-  let draftProxy = inst.proxy ? { ...inst.proxy, wireguard: inst.proxy.wireguard ? { ...inst.proxy.wireguard } : {} } : { enabled: false, killSwitch: true, protocol: 'wireguard', host: '', port: '', username: '', password: '', wireguard: {} };
+  let draftProxy = inst.proxy
+    ? {
+        ...inst.proxy,
+        wireguard: inst.proxy.wireguard ? { ...inst.proxy.wireguard } : {},
+        v2ray: inst.proxy.v2ray ? { ...inst.proxy.v2ray } : {},
+        openvpn: inst.proxy.openvpn ? { ...inst.proxy.openvpn } : {},
+        ikev2: inst.proxy.ikev2 ? { ...inst.proxy.ikev2 } : {},
+      }
+    : {
+        enabled: false,
+        killSwitch: true,
+        autoMatchIp: true,
+        autoReconnect: true,
+        protocol: 'wireguard',
+        host: '',
+        port: '',
+        username: '',
+        password: '',
+        wireguard: {},
+        v2ray: {},
+        openvpn: {},
+        ikev2: {},
+      };
 
   const presetIds = Object.keys(typeof ICONS === 'object' ? ICONS : {});
 
@@ -777,30 +836,18 @@ function openProfileModal(instanceId, activeTab) {
         '<div class="icon-preset-grid">' + presetHtml + '</div>'
       ) : '');
 
-    const isWg = draftProxy.protocol === 'wireguard';
+    const proto = draftProxy.protocol || 'wireguard';
     const wg = draftProxy.wireguard || {};
-    const proxyHtml =
-      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px">' +
-        '<input id="pmProxyEn" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.enabled ? 'checked' : '') + ' /> Enable Windscribe / VPN for this profile' +
-      '</label>' +
-      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:#8ee8bf">' +
-        '<input id="pmKillSwitch" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.killSwitch !== false ? 'checked' : '') + ' /> Kill Switch (block all traffic if VPN drops)' +
-      '</label>' +
-      '<div class="leak-badge">IP Leak Protection Active: WebRTC UDP leaks disabled, remote DNS through tunnel, and Geolocation blocked when VPN is active.</div>' +
-      '<label style="font-size:11.5px">Quick Paste Windscribe Config (.conf WireGuard or SOCKS5/HTTPS) or Upload .conf</label>' +
-      '<textarea id="pmProxyPaste" rows="3" dir="ltr" placeholder="Paste Windscribe WireGuard .conf ([Interface] ... [Peer] ...) or socks5://user:pass@host:1080"></textarea>' +
-      '<div style="display:flex;gap:6px;margin-bottom:8px">' +
-        '<button type="button" class="ghost" id="pmParseBtn" style="flex:1;border:1px solid var(--line)">Parse Config</button>' +
-        '<label class="ghost" style="flex:1;border:1px solid var(--line);text-align:center;padding:8px;border-radius:12px;cursor:pointer;font-size:12.5px">Load .conf File<input id="pmWgFile" type="file" accept=".conf,.txt" style="display:none" /></label>' +
-      '</div>' +
-      '<label style="font-size:11px">Protocol</label>' +
-      '<select id="pmProxyProto">' +
-        '<option value="wireguard"' + (isWg ? ' selected' : '') + '>WireGuard (Windscribe .conf / Key)</option>' +
-        '<option value="socks5"' + (draftProxy.protocol === 'socks5' ? ' selected' : '') + '>SOCKS5 Proxy</option>' +
-        '<option value="https"' + (draftProxy.protocol === 'https' ? ' selected' : '') + '>HTTPS Proxy</option>' +
-        '<option value="http"' + (draftProxy.protocol === 'http' ? ' selected' : '') + '>HTTP Proxy</option>' +
-      '</select>' +
-      (isWg ? (
+    const v2 = draftProxy.v2ray || {};
+    const ov = draftProxy.openvpn || {};
+    const ike = draftProxy.ikev2 || {};
+    const geo = ui.vpnGeo && ui.vpnGeo[instanceId];
+    const rtStatus = (ui.vpnStatus && ui.vpnStatus[instanceId]) || 'off';
+    const rtErr = ui.vpnError && ui.vpnError[instanceId];
+
+    let protoFieldsHtml = '';
+    if (proto === 'wireguard') {
+      protoFieldsHtml =
         '<label style="font-size:11px">Interface PrivateKey</label>' +
         '<input id="pmWgPriv" dir="ltr" placeholder="Base64 PrivateKey" value="' + esc(wg.privateKey || '') + '" />' +
         '<label style="font-size:11px">Peer PublicKey</label>' +
@@ -812,8 +859,36 @@ function openProfileModal(instanceId, activeTab) {
           '<div><label>DNS</label><input id="pmWgDns" dir="ltr" placeholder="10.255.255.3" value="' + esc(wg.dns || '') + '" /></div>' +
         '</div>' +
         '<label style="font-size:11px;margin-top:6px;display:block">PresharedKey (optional)</label>' +
-        '<input id="pmWgPsk" dir="ltr" placeholder="Optional PresharedKey" value="' + esc(wg.presharedKey || '') + '" />'
-      ) : (
+        '<input id="pmWgPsk" dir="ltr" placeholder="Optional PresharedKey" value="' + esc(wg.presharedKey || '') + '" />';
+    } else if (proto === 'v2ray') {
+      protoFieldsHtml =
+        '<label style="font-size:11px">V2Ray / Xray Link or JSON (vless://, vmess://, trojan://, ss://)</label>' +
+        '<textarea id="pmV2Config" rows="4" dir="ltr" placeholder="vless://uuid@host:443?security=reality&...">' + esc(v2.config || '') + '</textarea>' +
+        '<label style="font-size:11px">Tunnel DNS</label>' +
+        '<input id="pmV2Dns" dir="ltr" placeholder="1.1.1.1" value="' + esc(v2.dns || '1.1.1.1') + '" />';
+    } else if (proto === 'openvpn') {
+      protoFieldsHtml =
+        '<div class="leak-badge" style="color:#f5a623;border-color:rgba(245,166,35,.35);background:rgba(245,166,35,.08)">System-level tunnel: uses OpenVPN client (Wintun/TAP) when installed.</div>' +
+        '<label style="font-size:11px">OpenVPN (.ovpn) Config</label>' +
+        '<textarea id="pmOvpnConfig" rows="4" dir="ltr" placeholder="Paste .ovpn contents or load file above...">' + esc(ov.ovpnConfig || '') + '</textarea>' +
+        '<div class="wnet-gas-grid">' +
+          '<div><label>Username (optional)</label><input id="pmOvpnUser" dir="ltr" value="' + esc(ov.username || '') + '" /></div>' +
+          '<div><label>Password (optional)</label><input id="pmOvpnPass" type="password" dir="ltr" value="' + esc(ov.password || '') + '" /></div>' +
+        '</div>';
+    } else if (proto === 'ikev2') {
+      protoFieldsHtml =
+        '<div class="leak-badge" style="color:#f5a623;border-color:rgba(245,166,35,.35);background:rgba(245,166,35,.08)">Windows Native IKEv2: connects via Windows VPN adapter.</div>' +
+        '<label style="font-size:11px">IKEv2 Server Address</label>' +
+        '<input id="pmIkeServer" dir="ltr" placeholder="e.g. nl-ikev2.windscribe.com" value="' + esc(ike.server || '') + '" />' +
+        '<div class="wnet-gas-grid">' +
+          '<div><label>Username</label><input id="pmIkeUser" dir="ltr" value="' + esc(ike.username || '') + '" /></div>' +
+          '<div><label>Password</label><input id="pmIkePass" type="password" dir="ltr" value="' + esc(ike.password || '') + '" /></div>' +
+        '</div>' +
+        '<label style="display:flex;align-items:center;gap:8px;margin-top:6px;font-size:11.5px">' +
+          '<input id="pmIkeSplit" type="checkbox" style="width:auto;margin:0" ' + (ike.splitTunnel ? 'checked' : '') + ' /> Split Tunneling (route only VPN subnet)' +
+        '</label>';
+    } else {
+      protoFieldsHtml =
         '<div class="wnet-gas-grid">' +
           '<div><label>Host / Server</label><input id="pmProxyHost" dir="ltr" placeholder="socks-nl.windscribe.com" value="' + esc(draftProxy.host || '') + '" /></div>' +
           '<div><label>Port</label><input id="pmProxyPort" type="number" min="1" max="65535" placeholder="1080" value="' + esc(draftProxy.port || '') + '" /></div>' +
@@ -821,9 +896,49 @@ function openProfileModal(instanceId, activeTab) {
         '<div class="wnet-gas-grid" style="margin-top:6px">' +
           '<div><label>Username</label><input id="pmProxyUser" dir="ltr" value="' + esc(draftProxy.username || '') + '" /></div>' +
           '<div><label>Password</label><input id="pmProxyPass" type="password" dir="ltr" value="' + esc(draftProxy.password || '') + '" /></div>' +
-        '</div>'
-      )) +
-      '<button type="button" class="ghost" id="pmTestIp" style="width:100%;margin-top:10px;border:1px solid var(--line)">Test IP / Check Leak</button>' +
+        '</div>';
+    }
+
+    const liveBanner = geo
+      ? '<div class="leak-badge">Connected: <b>' + esc(geo.ip) + '</b> (' + esc([geo.city, geo.countryCode].filter(Boolean).join(', ')) + ') · TZ: ' + esc(geo.timezone || '-') + ' · Locale: ' + esc(geo.locale || '-') + ' · ' + esc(geo.latencyMs || 0) + 'ms</div>'
+      : (rtErr ? '<div class="leak-badge" style="color:#ff6b81;border-color:rgba(255,93,115,.4);background:rgba(255,93,115,.1)">Status (' + esc(rtStatus.toUpperCase()) + '): ' + esc(rtErr) + '</div>' : '');
+
+    const proxyHtml =
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px">' +
+        '<input id="pmProxyEn" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.enabled ? 'checked' : '') + ' /> Enable VPN / Proxy for this profile' +
+      '</label>' +
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:5px;font-size:12px;color:#8ee8bf">' +
+        '<input id="pmKillSwitch" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.killSwitch !== false ? 'checked' : '') + ' /> Ultra Kill Switch (zero-leak socket + DNS + request block)' +
+      '</label>' +
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:5px;font-size:12px;color:#a8d5ff">' +
+        '<input id="pmAutoMatch" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.autoMatchIp !== false ? 'checked' : '') + ' /> Auto-Match IP (Timezone, Geo, DNS, Language/Keyboard, WebRTC)' +
+      '</label>' +
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px">' +
+        '<input id="pmAutoReconnect" type="checkbox" style="width:auto;margin:0" ' + (draftProxy.autoReconnect ? 'checked' : '') + ' /> Auto-Reconnect if tunnel drops' +
+      '</label>' +
+      liveBanner +
+      '<label style="font-size:11.5px">Quick Import (WireGuard .conf, vless/vmess/trojan/ss, .ovpn, socks5://)</label>' +
+      '<textarea id="pmProxyPaste" rows="2" dir="ltr" placeholder="Paste any config or URI and click Parse Config..."></textarea>' +
+      '<div style="display:flex;gap:6px;margin-bottom:8px">' +
+        '<button type="button" class="ghost" id="pmParseBtn" style="flex:1;border:1px solid var(--line)">Parse Config</button>' +
+        '<label class="ghost" style="flex:1;border:1px solid var(--line);text-align:center;padding:8px;border-radius:12px;cursor:pointer;font-size:12.5px">Load File (.conf/.ovpn)<input id="pmWgFile" type="file" accept=".conf,.ovpn,.txt,.json" style="display:none" /></label>' +
+      '</div>' +
+      '<label style="font-size:11px">Protocol</label>' +
+      '<select id="pmProxyProto">' +
+        '<option value="wireguard"' + (proto === 'wireguard' ? ' selected' : '') + '>WireGuard (Isolated Per-Profile)</option>' +
+        '<option value="v2ray"' + (proto === 'v2ray' ? ' selected' : '') + '>V2Ray / Xray - VLESS, VMess, Trojan, SS (Isolated)</option>' +
+        '<option value="socks5"' + (proto === 'socks5' ? ' selected' : '') + '>SOCKS5 Proxy (Isolated)</option>' +
+        '<option value="https"' + (proto === 'https' ? ' selected' : '') + '>HTTPS Proxy (Isolated)</option>' +
+        '<option value="http"' + (proto === 'http' ? ' selected' : '') + '>HTTP Proxy (Isolated)</option>' +
+        '<option value="openvpn"' + (proto === 'openvpn' ? ' selected' : '') + '>OpenVPN (.ovpn - System Tunnel)</option>' +
+        '<option value="ikev2"' + (proto === 'ikev2' ? ' selected' : '') + '>IKEv2 (Windows Native Tunnel)</option>' +
+      '</select>' +
+      protoFieldsHtml +
+      '<div class="wnet-gas-grid" style="margin-top:6px">' +
+        '<div><label>Timezone Override (blank = auto)</label><input id="pmCustomTz" dir="ltr" placeholder="Auto from VPN IP" value="' + esc(draftProxy.customTimezone || '') + '" /></div>' +
+        '<div><label>Locale Override (blank = auto)</label><input id="pmCustomLoc" dir="ltr" placeholder="Auto from VPN IP" value="' + esc(draftProxy.customLocale || '') + '" /></div>' +
+      '</div>' +
+      '<button type="button" class="ghost" id="pmTestIp" style="width:100%;margin-top:10px;border:1px solid var(--line)">Connect, Sync IP Fingerprint &amp; Check Leak</button>' +
       '<p id="pmProxyStatus" class="muted" style="font-size:11.5px;margin:6px 0 0"></p>';
 
     openModal(
@@ -850,6 +965,10 @@ function openProfileModal(instanceId, activeTab) {
           ...draftProxy,
           enabled: $('pmProxyEn').checked,
           killSwitch: $('pmKillSwitch') ? $('pmKillSwitch').checked : true,
+          autoMatchIp: $('pmAutoMatch') ? $('pmAutoMatch').checked : true,
+          autoReconnect: $('pmAutoReconnect') ? $('pmAutoReconnect').checked : false,
+          customTimezone: $('pmCustomTz') ? $('pmCustomTz').value.trim() : '',
+          customLocale: $('pmCustomLoc') ? $('pmCustomLoc').value.trim() : '',
           protocol: proto,
         };
         if (proto === 'wireguard') {
@@ -861,6 +980,27 @@ function openProfileModal(instanceId, activeTab) {
             address: $('pmWgAddr') ? $('pmWgAddr').value.trim() : '',
             dns: $('pmWgDns') ? $('pmWgDns').value.trim() : '',
             presharedKey: $('pmWgPsk') ? $('pmWgPsk').value.trim() : '',
+          };
+        } else if (proto === 'v2ray') {
+          draftProxy.v2ray = {
+            ...(draftProxy.v2ray || {}),
+            config: $('pmV2Config') ? $('pmV2Config').value.trim() : '',
+            dns: $('pmV2Dns') ? $('pmV2Dns').value.trim() : '1.1.1.1',
+          };
+        } else if (proto === 'openvpn') {
+          draftProxy.openvpn = {
+            ...(draftProxy.openvpn || {}),
+            ovpnConfig: $('pmOvpnConfig') ? $('pmOvpnConfig').value : '',
+            username: $('pmOvpnUser') ? $('pmOvpnUser').value.trim() : '',
+            password: $('pmOvpnPass') ? $('pmOvpnPass').value : '',
+          };
+        } else if (proto === 'ikev2') {
+          draftProxy.ikev2 = {
+            ...(draftProxy.ikev2 || {}),
+            server: $('pmIkeServer') ? $('pmIkeServer').value.trim() : '',
+            username: $('pmIkeUser') ? $('pmIkeUser').value.trim() : '',
+            password: $('pmIkePass') ? $('pmIkePass').value : '',
+            splitTunnel: $('pmIkeSplit') ? $('pmIkeSplit').checked : false,
           };
         } else {
           draftProxy.host = $('pmProxyHost') ? $('pmProxyHost').value.trim() : '';
@@ -913,12 +1053,8 @@ function openProfileModal(instanceId, activeTab) {
       const applyParsedConfig = (rawText) => {
         const parsed = parseWindscribeInput(rawText);
         if (!parsed) { $('pmErr').textContent = 'Could not parse config. Check format or enter fields manually.'; return; }
-        if (parsed.unsupportedVpnConfig) {
-          $('pmErr').textContent = 'OpenVPN (.ovpn) requires a system-wide TUN driver. Use Windscribe WireGuard (.conf) or SOCKS5/HTTPS Proxy instead.';
-          return;
-        }
         $('pmErr').textContent = '';
-        draftProxy = { ...draftProxy, enabled: true, killSwitch: true, ...parsed };
+        draftProxy = { ...draftProxy, enabled: true, killSwitch: true, autoMatchIp: true, ...parsed };
         renderBody();
       };
       $('pmParseBtn').onclick = () => applyParsedConfig($('pmProxyPaste').value);
@@ -931,14 +1067,14 @@ function openProfileModal(instanceId, activeTab) {
       }
       $('pmTestIp').onclick = async () => {
         syncDraftFromDom();
-        $('pmProxyStatus').textContent = 'Saving and testing IP...';
+        $('pmProxyStatus').textContent = 'Connecting, syncing TZ/Geo/Locale & testing IP...';
         const saveRes = await window.api.updateProfile({ instanceId, proxy: draftProxy });
         if (!saveRes.ok) { $('pmErr').textContent = saveRes.error || 'Invalid proxy'; return; }
         const res = await window.api.testProfileProxy(instanceId);
         if (res.ok) {
-          $('pmProxyStatus').textContent = (res.proxyEnabled ? 'Proxy IP: ' : 'Direct IP: ') + res.ip + (res.country ? ' (' + [res.city, res.country].filter(Boolean).join(', ') + ')' : '') + (res.org ? ' - ' + res.org : '');
+          $('pmProxyStatus').textContent = (res.proxyEnabled ? 'VPN IP: ' : 'Direct IP: ') + res.ip + (res.country ? ' (' + [res.city, res.country].filter(Boolean).join(', ') + ')' : '') + (res.timezone ? ' · TZ: ' + res.timezone : '') + (res.locale ? ' · Locale: ' + res.locale : '') + (res.latencyMs ? ' · ' + res.latencyMs + 'ms' : '');
         } else {
-          $('pmProxyStatus').textContent = 'Test failed: ' + (res.error || 'Check host/port/credentials');
+          $('pmProxyStatus').textContent = 'Test failed: ' + (res.error || 'Check config/credentials');
         }
       };
     }

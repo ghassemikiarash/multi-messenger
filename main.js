@@ -6,15 +6,17 @@ const { spawn } = require('child_process');
 const net = require('net');
 const attachNativeMenus = require('./native-menus');
 const { createWallet, resolveConfirm } = require('./wallet');
+const vpn = require('./vpn-manager');
 
 const walletManager = new Map(); // instanceId -> wallet instance, fully isolated per profile
 let ElectronBlocker = null;
 try { ElectronBlocker = require('@ghostery/adblocker-electron').ElectronBlocker; } catch { ElectronBlocker = null; }
 
-// Privacy: stop WebRTC from leaking the real local/public IP behind a VPN/proxy
+// Privacy: stop WebRTC and HTTP/3 QUIC from leaking the real local/public IP behind a VPN/proxy
 app.commandLine.appendSwitch('webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 app.commandLine.appendSwitch('enable-features', 'WebRtcHideLocalIpsWithMdns');
+app.commandLine.appendSwitch('disable-quic');
 
 const SIDEBAR_WIDTH = 78;
 const TOOLBAR_HEIGHT = 78;
@@ -35,78 +37,178 @@ const blockedPartitions = new Set();
 const headerPartitions = new Set();
 const permissionPartitions = new Set();
 const proxyAuthByPartition = new Map();
-const wireproxyProcs = new Map(); // instanceId -> { proc, port, confPath }
-const vpnRuntimeStatus = {}; // instanceId -> 'off' | 'connected' | 'blocked' | 'error'
+const vpnProcs = new Map(); // instanceId -> { type, proc, port, files: [] }
+const killSwitchTripped = new Set(); // partition strings actively blocked by Kill Switch
+const vpnRuntimeStatus = {}; // instanceId -> 'off' | 'connecting' | 'connected' | 'blocked' | 'error'
+const vpnRuntimeError = {}; // instanceId -> string
+const vpnGeoByInstance = {}; // instanceId -> { ip, countryCode, country, city, lat, lon, timezone, locale, languages, acceptLanguage, isp, latencyMs }
 let pendingBlockerViews = [];
 
-function getWireproxyPath() {
-  const resPath = path.join(process.resourcesPath || '', 'bin', 'wireproxy.exe');
-  if (fs.existsSync(resPath)) return resPath;
-  const devPath = path.join(__dirname, 'bin', 'wireproxy.exe');
-  if (fs.existsSync(devPath)) return devPath;
+function stopVpnTunnel(instanceId) {
+  const entry = vpnProcs.get(instanceId);
+  if (entry) {
+    vpnProcs.delete(instanceId);
+    try { if (entry.proc && !entry.proc.killed) entry.proc.kill(); } catch {}
+    if (Array.isArray(entry.files)) {
+      entry.files.forEach((f) => { try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch {} });
+    }
+    if (entry.type === 'ikev2') {
+      vpn.disconnectIkev2(instanceId).catch(() => {});
+    }
+  }
+}
+
+function stopAllVpnTunnels() {
+  for (const id of Array.from(vpnProcs.keys())) stopVpnTunnel(id);
+}
+
+async function applySpoofToWebContents(instanceId, wc) {
+  if (!wc || wc.isDestroyed()) return;
+  const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+  const p = inst && inst.proxy;
+  const geo = vpnGeoByInstance[instanceId];
+
+  try {
+    if (typeof wc.setWebRTCIPHandlingPolicy === 'function') {
+      wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    }
+  } catch {}
+
+  const shouldSpoof = !!(p && p.enabled && p.autoMatchIp !== false && geo);
+  try {
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+  } catch {
+    return;
+  }
+  try {
+    if (shouldSpoof) {
+      const tz = (p.customTimezone && String(p.customTimezone).trim()) || geo.timezone;
+      const loc = (p.customLocale && String(p.customLocale).trim()) || geo.locale || 'en-US';
+      const acceptLang = geo.acceptLanguage || (loc + ',en;q=0.8');
+      if (tz) await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: tz }).catch(() => {});
+      if (geo.lat != null && geo.lon != null) {
+        await wc.debugger.sendCommand('Emulation.setGeolocationOverride', {
+          latitude: Number(geo.lat),
+          longitude: Number(geo.lon),
+          accuracy: 85,
+        }).catch(() => {});
+      }
+      if (loc) await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: loc }).catch(() => {});
+      await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
+        userAgent: CHROME_UA,
+        acceptLanguage: acceptLang,
+      }).catch(() => {});
+    } else {
+      await wc.debugger.sendCommand('Emulation.clearGeolocationOverride').catch(() => {});
+      await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' }).catch(() => {});
+      await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: '' }).catch(() => {});
+      await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
+        userAgent: CHROME_UA,
+        acceptLanguage: 'en-US,en;q=0.9',
+      }).catch(() => {});
+    }
+  } catch {}
+}
+
+async function applySpoofToInstanceViews(instanceId) {
+  const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+  if (!inst || !Array.isArray(inst.tabs)) return;
+  for (const tab of inst.tabs) {
+    const view = views[tabKey(instanceId, tab.id)];
+    if (view && !view.webContents.isDestroyed()) {
+      await applySpoofToWebContents(instanceId, view.webContents);
+    }
+  }
+}
+
+async function fetchIpGeoViaSession(ses) {
+  const t0 = Date.now();
+  try {
+    const res = await ses.fetch('https://ipwho.is/', { signal: AbortSignal.timeout(8000) });
+    if (res.ok) {
+      const d = await res.json();
+      if (d && d.ip && d.success !== false) {
+        const loc = vpn.getLocaleForCountry(d.country_code);
+        return {
+          ip: d.ip,
+          countryCode: d.country_code || '',
+          country: d.country || '',
+          city: d.city || '',
+          lat: typeof d.latitude === 'number' ? d.latitude : null,
+          lon: typeof d.longitude === 'number' ? d.longitude : null,
+          timezone: (d.timezone && d.timezone.id) || '',
+          isp: (d.connection && d.connection.isp) || '',
+          locale: loc.locale,
+          languages: loc.languages,
+          acceptLanguage: loc.acceptLanguage,
+          latencyMs: Date.now() - t0,
+        };
+      }
+    }
+  } catch {}
+
+  try {
+    const res2 = await ses.fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(8000) });
+    if (res2.ok) {
+      const d2 = await res2.json();
+      const [latStr, lonStr] = String(d2.loc || '').split(',');
+      const lat = latStr ? Number(latStr) : null;
+      const lon = lonStr ? Number(lonStr) : null;
+      const loc = vpn.getLocaleForCountry(d2.country);
+      return {
+        ip: d2.ip || 'Unknown',
+        countryCode: d2.country || '',
+        country: d2.country || '',
+        city: d2.city || '',
+        lat: Number.isFinite(lat) ? lat : null,
+        lon: Number.isFinite(lon) ? lon : null,
+        timezone: d2.timezone || '',
+        isp: d2.org || '',
+        locale: loc.locale,
+        languages: loc.languages,
+        acceptLanguage: loc.acceptLanguage,
+        latencyMs: Date.now() - t0,
+      };
+    }
+  } catch {}
   return null;
 }
 
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = addr && addr.port;
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
-function stopWireproxy(instanceId) {
-  const entry = wireproxyProcs.get(instanceId);
-  if (entry) {
-    wireproxyProcs.delete(instanceId);
-    try { if (entry.proc && !entry.proc.killed) entry.proc.kill(); } catch {}
-    try { if (entry.confPath && fs.existsSync(entry.confPath)) fs.unlinkSync(entry.confPath); } catch {}
+async function syncGeoSpoofForInstance(inst) {
+  if (!inst || !inst.instanceId) return null;
+  const ses = session.fromPartition('persist:' + inst.instanceId);
+  const geo = await fetchIpGeoViaSession(ses);
+  if (geo) {
+    vpnGeoByInstance[inst.instanceId] = geo;
+    await applySpoofToInstanceViews(inst.instanceId);
+    sendUi();
   }
+  return geo;
 }
 
-function stopAllWireproxies() {
-  for (const id of Array.from(wireproxyProcs.keys())) stopWireproxy(id);
-}
-
-function buildWireproxyIni(wg, localPort) {
-  const lines = [
-    '[Interface]',
-    'PrivateKey = ' + String(wg.privateKey || '').trim(),
-    'Address = ' + String(wg.address || '10.0.0.2/32').trim(),
-  ];
-  if (wg.dns && String(wg.dns).trim()) lines.push('DNS = ' + String(wg.dns).trim());
-  if (wg.mtu && Number(wg.mtu) > 0) lines.push('MTU = ' + Number(wg.mtu));
-  lines.push(
-    '',
-    '[Peer]',
-    'PublicKey = ' + String(wg.publicKey || '').trim()
-  );
-  if (wg.presharedKey && String(wg.presharedKey).trim()) {
-    lines.push('PresharedKey = ' + String(wg.presharedKey).trim());
-  }
-  lines.push(
-    'Endpoint = ' + String(wg.endpoint || '').trim(),
-    'AllowedIPs = ' + (wg.allowedIps && String(wg.allowedIps).trim() ? String(wg.allowedIps).trim() : '0.0.0.0/0'),
-    'PersistentKeepalive = 25',
-    '',
-    '[Socks5]',
-    'BindAddress = 127.0.0.1:' + localPort,
-    ''
-  );
-  return lines.join('\n');
-}
-
-async function engageKillSwitch(ses, instanceId) {
+async function engageKillSwitch(ses, instanceId, reason) {
+  const partition = 'persist:' + instanceId;
+  killSwitchTripped.add(partition);
   try {
     await ses.closeAllConnections().catch(() => {});
     await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:1', proxyBypassRules: '' });
   } catch {}
   vpnRuntimeStatus[instanceId] = 'blocked';
+  vpnRuntimeError[instanceId] = reason || 'Kill Switch active: all traffic blocked';
+  sendUi();
+}
+
+async function preLockKillSwitch(ses, instanceId, p) {
+  const partition = 'persist:' + instanceId;
+  if (p && p.killSwitch !== false) {
+    killSwitchTripped.add(partition);
+    try {
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:1', proxyBypassRules: '' });
+    } catch {}
+  }
+  vpnRuntimeStatus[instanceId] = 'connecting';
+  vpnRuntimeError[instanceId] = '';
   sendUi();
 }
 
@@ -115,59 +217,207 @@ async function applyProxyToInstance(inst) {
   const partition = 'persist:' + inst.instanceId;
   const ses = session.fromPartition(partition);
   const p = inst.proxy;
-  stopWireproxy(inst.instanceId);
+  stopVpnTunnel(inst.instanceId);
   try {
     if (!p || !p.enabled) {
+      killSwitchTripped.delete(partition);
       proxyAuthByPartition.delete(partition);
+      delete vpnGeoByInstance[inst.instanceId];
+      vpnRuntimeError[inst.instanceId] = '';
       await ses.closeAllConnections().catch(() => {});
       await ses.setProxy({ mode: 'direct' });
       vpnRuntimeStatus[inst.instanceId] = 'off';
+      await applySpoofToInstanceViews(inst.instanceId);
+      sendUi();
       return;
     }
 
+    await preLockKillSwitch(ses, inst.instanceId, p);
+
+    const handleTunnelFailure = async (errMsg) => {
+      if (p.killSwitch !== false) {
+        await engageKillSwitch(ses, inst.instanceId, errMsg);
+      } else {
+        killSwitchTripped.delete(partition);
+        vpnRuntimeStatus[inst.instanceId] = 'error';
+        vpnRuntimeError[inst.instanceId] = errMsg || 'VPN connection failed';
+        sendUi();
+      }
+    };
+
     if (p.protocol === 'wireguard') {
       const wg = p.wireguard || {};
-      const wpBin = getWireproxyPath();
+      const wpBin = vpn.getBinPath('wireproxy.exe');
       if (!wpBin || !wg.privateKey || !wg.publicKey || !wg.endpoint) {
-        if (p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
-        else vpnRuntimeStatus[inst.instanceId] = 'error';
-        return;
+        return handleTunnelFailure('WireGuard requires PrivateKey, PublicKey, and Endpoint');
       }
-      const localPort = await findFreePort();
+      const localPort = await vpn.findFreePort();
       const confPath = path.join(userDataPath, 'wg-' + inst.instanceId + '.conf');
-      fs.writeFileSync(confPath, buildWireproxyIni(wg, localPort), 'utf-8');
+      fs.writeFileSync(confPath, vpn.buildWireproxyIni(wg, localPort), 'utf-8');
       const proc = spawn(wpBin, ['-c', confPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-      wireproxyProcs.set(inst.instanceId, { proc, port: localPort, confPath });
+      vpnProcs.set(inst.instanceId, { type: 'wireguard', proc, port: localPort, files: [confPath] });
 
-      let earlyExited = false;
       proc.on('exit', () => {
-        const cur = wireproxyProcs.get(inst.instanceId);
+        const cur = vpnProcs.get(inst.instanceId);
         if (cur && cur.proc === proc) {
-          wireproxyProcs.delete(inst.instanceId);
-          earlyExited = true;
-          const latestInst = state.instances.find((x) => x.instanceId === inst.instanceId);
-          if (latestInst && latestInst.proxy && latestInst.proxy.enabled && latestInst.proxy.killSwitch) {
-            engageKillSwitch(ses, inst.instanceId);
+          vpnProcs.delete(inst.instanceId);
+          const latest = state.instances.find((x) => x.instanceId === inst.instanceId);
+          if (latest && latest.proxy && latest.proxy.enabled && latest.proxy.killSwitch !== false) {
+            engageKillSwitch(ses, inst.instanceId, 'WireGuard tunnel disconnected');
           } else {
             vpnRuntimeStatus[inst.instanceId] = 'error';
+            vpnRuntimeError[inst.instanceId] = 'WireGuard disconnected';
             sendUi();
           }
         }
       });
 
-      await new Promise((r) => setTimeout(r, 350));
-      if (earlyExited || !wireproxyProcs.has(inst.instanceId)) {
-        if (p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
-        else vpnRuntimeStatus[inst.instanceId] = 'error';
-        return;
+      const ready = await vpn.waitForPort(localPort, 4000);
+      if (!ready || !vpnProcs.has(inst.instanceId)) {
+        stopVpnTunnel(inst.instanceId);
+        return handleTunnelFailure('WireGuard tunnel failed to start');
       }
+      killSwitchTripped.delete(partition);
       proxyAuthByPartition.delete(partition);
       await ses.closeAllConnections().catch(() => {});
-      await ses.setProxy({
-        proxyRules: 'socks5://127.0.0.1:' + localPort,
-        proxyBypassRules: '',
-      });
+      await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:' + localPort, proxyBypassRules: '' });
       vpnRuntimeStatus[inst.instanceId] = 'connected';
+      vpnRuntimeError[inst.instanceId] = '';
+      sendUi();
+      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
+      return;
+    }
+
+    if (p.protocol === 'v2ray') {
+      const xrayBin = vpn.getBinPath('xray.exe');
+      if (!xrayBin || !p.v2ray || !p.v2ray.config) {
+        return handleTunnelFailure('V2Ray/Xray requires a valid vless/vmess/trojan/ss URI or JSON');
+      }
+      const localPort = await vpn.findFreePort();
+      const confPath = path.join(userDataPath, 'xray-' + inst.instanceId + '.json');
+      const xrayJson = vpn.buildXrayConfig(p.v2ray.config, localPort, p.v2ray.dns);
+      fs.writeFileSync(confPath, JSON.stringify(xrayJson, null, 2), 'utf-8');
+      const proc = spawn(xrayBin, ['run', '-c', confPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      vpnProcs.set(inst.instanceId, { type: 'v2ray', proc, port: localPort, files: [confPath] });
+
+      let lastErr = '';
+      proc.stderr.on('data', (d) => { lastErr = String(d || '').trim().slice(-200); });
+      proc.on('exit', () => {
+        const cur = vpnProcs.get(inst.instanceId);
+        if (cur && cur.proc === proc) {
+          vpnProcs.delete(inst.instanceId);
+          const latest = state.instances.find((x) => x.instanceId === inst.instanceId);
+          if (latest && latest.proxy && latest.proxy.enabled && latest.proxy.killSwitch !== false) {
+            engageKillSwitch(ses, inst.instanceId, lastErr || 'Xray tunnel disconnected');
+          } else {
+            vpnRuntimeStatus[inst.instanceId] = 'error';
+            vpnRuntimeError[inst.instanceId] = lastErr || 'Xray disconnected';
+            sendUi();
+          }
+        }
+      });
+
+      const ready = await vpn.waitForPort(localPort, 4500);
+      if (!ready || !vpnProcs.has(inst.instanceId)) {
+        stopVpnTunnel(inst.instanceId);
+        return handleTunnelFailure(lastErr || 'Xray tunnel failed to listen');
+      }
+      killSwitchTripped.delete(partition);
+      proxyAuthByPartition.delete(partition);
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({ proxyRules: 'socks5://127.0.0.1:' + localPort, proxyBypassRules: '' });
+      vpnRuntimeStatus[inst.instanceId] = 'connected';
+      vpnRuntimeError[inst.instanceId] = '';
+      sendUi();
+      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
+      return;
+    }
+
+    if (p.protocol === 'openvpn') {
+      const ovpnBin = vpn.getOpenVpnPath();
+      const ov = p.openvpn || {};
+      if (!ovpnBin) {
+        return handleTunnelFailure('OpenVPN client not found. Install OpenVPN GUI or place openvpn.exe in bin/.');
+      }
+      if (!ov.ovpnConfig || !String(ov.ovpnConfig).trim()) {
+        return handleTunnelFailure('OpenVPN requires a .ovpn config');
+      }
+      const confPath = path.join(userDataPath, 'ovpn-' + inst.instanceId + '.ovpn');
+      const authPath = path.join(userDataPath, 'ovpn-auth-' + inst.instanceId + '.txt');
+      const files = [confPath];
+      let ovpnText = String(ov.ovpnConfig);
+      if (ov.username && ov.password) {
+        fs.writeFileSync(authPath, String(ov.username) + '\n' + String(ov.password) + '\n', 'utf-8');
+        files.push(authPath);
+        ovpnText = ovpnText.replace(/^\s*auth-user-pass.*$/gm, '') + '\nauth-user-pass "' + authPath.replace(/\\/g, '\\\\') + '"\n';
+      }
+      fs.writeFileSync(confPath, ovpnText, 'utf-8');
+      const proc = spawn(ovpnBin, ['--config', confPath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      vpnProcs.set(inst.instanceId, { type: 'openvpn', proc, port: null, files });
+
+      let connected = false;
+      let errBuf = '';
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(), 10000);
+        const onData = (chunk) => {
+          const s = String(chunk || '');
+          errBuf = (errBuf + s).slice(-300);
+          if (s.includes('Initialization Sequence Completed')) {
+            connected = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+        proc.stdout.on('data', onData);
+        proc.stderr.on('data', onData);
+        proc.on('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+
+      proc.on('exit', () => {
+        const cur = vpnProcs.get(inst.instanceId);
+        if (cur && cur.proc === proc) {
+          vpnProcs.delete(inst.instanceId);
+          const latest = state.instances.find((x) => x.instanceId === inst.instanceId);
+          if (latest && latest.proxy && latest.proxy.enabled && latest.proxy.killSwitch !== false) {
+            engageKillSwitch(ses, inst.instanceId, 'OpenVPN disconnected');
+          } else {
+            vpnRuntimeStatus[inst.instanceId] = 'error';
+            vpnRuntimeError[inst.instanceId] = 'OpenVPN disconnected';
+            sendUi();
+          }
+        }
+      });
+
+      if (!connected) {
+        stopVpnTunnel(inst.instanceId);
+        return handleTunnelFailure(errBuf.trim() || 'OpenVPN failed (may require Admin/Wintun driver)');
+      }
+      killSwitchTripped.delete(partition);
+      proxyAuthByPartition.delete(partition);
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({ mode: 'system' });
+      vpnRuntimeStatus[inst.instanceId] = 'connected';
+      vpnRuntimeError[inst.instanceId] = '';
+      sendUi();
+      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
+      return;
+    }
+
+    if (p.protocol === 'ikev2') {
+      const ike = p.ikev2 || {};
+      await vpn.connectIkev2(inst.instanceId, ike);
+      vpnProcs.set(inst.instanceId, { type: 'ikev2', proc: null, port: null, files: [] });
+      killSwitchTripped.delete(partition);
+      proxyAuthByPartition.delete(partition);
+      await ses.closeAllConnections().catch(() => {});
+      await ses.setProxy({ mode: 'system' });
+      vpnRuntimeStatus[inst.instanceId] = 'connected';
+      vpnRuntimeError[inst.instanceId] = '';
+      sendUi();
+      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
       return;
     }
 
@@ -175,9 +425,9 @@ async function applyProxyToInstance(inst) {
       const proto = ['socks5', 'https', 'http'].includes(p.protocol) ? p.protocol : 'socks5';
       const port = Number(p.port);
       if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-        if (p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
-        return;
+        return handleTunnelFailure('Invalid proxy port');
       }
+      killSwitchTripped.delete(partition);
       proxyAuthByPartition.set(partition, {
         username: String(p.username || ''),
         password: String(p.password || ''),
@@ -188,19 +438,55 @@ async function applyProxyToInstance(inst) {
         proxyBypassRules: '',
       });
       vpnRuntimeStatus[inst.instanceId] = 'connected';
-    } else if (p.killSwitch) {
-      await engageKillSwitch(ses, inst.instanceId);
+      vpnRuntimeError[inst.instanceId] = '';
+      sendUi();
+      if (p.autoMatchIp !== false) syncGeoSpoofForInstance(inst).catch(() => {});
     } else {
-      proxyAuthByPartition.delete(partition);
-      await ses.closeAllConnections().catch(() => {});
-      await ses.setProxy({ mode: 'direct' });
-      vpnRuntimeStatus[inst.instanceId] = 'off';
+      return handleTunnelFailure('Missing VPN/Proxy configuration');
     }
   } catch (e) {
     console.error('applyProxyToInstance error:', e && e.message);
-    if (p && p.enabled && p.killSwitch) await engageKillSwitch(ses, inst.instanceId);
-    else vpnRuntimeStatus[inst.instanceId] = 'error';
+    if (p && p.enabled && p.killSwitch !== false) await engageKillSwitch(ses, inst.instanceId, e && e.message);
+    else {
+      vpnRuntimeStatus[inst.instanceId] = 'error';
+      vpnRuntimeError[inst.instanceId] = (e && e.message) || 'Connection error';
+      sendUi();
+    }
   }
+}
+
+function startVpnWatchdog() {
+  setInterval(async () => {
+    if (!state || !Array.isArray(state.instances)) return;
+    for (const inst of state.instances) {
+      const p = inst.proxy;
+      if (!p || !p.enabled) continue;
+      const st = vpnRuntimeStatus[inst.instanceId];
+      if (st === 'connecting') continue;
+      const ses = session.fromPartition('persist:' + inst.instanceId);
+      let healthy = true;
+
+      if (p.protocol === 'wireguard' || p.protocol === 'v2ray') {
+        const entry = vpnProcs.get(inst.instanceId);
+        if (!entry || !entry.proc || entry.proc.killed || !entry.port) healthy = false;
+        else healthy = await vpn.probeTcpPort(entry.port, 800);
+      } else if (p.protocol === 'openvpn') {
+        const entry = vpnProcs.get(inst.instanceId);
+        healthy = !!(entry && entry.proc && !entry.proc.killed);
+      } else if (p.protocol === 'ikev2') {
+        healthy = await vpn.isIkev2Connected(inst.instanceId);
+      }
+
+      if (!healthy) {
+        if (p.killSwitch !== false && st !== 'blocked') {
+          await engageKillSwitch(ses, inst.instanceId, 'Tunnel health check failed (Kill Switch active)');
+        }
+        if (p.autoReconnect) {
+          applyProxyToInstance(inst).catch(() => {});
+        }
+      }
+    }
+  }, 6000);
 }
 
 function moveInstance(instanceId, direction) {
@@ -281,10 +567,19 @@ function attachBlockerToPartition(partition, view) {
 function applyPrivacyHeaders(partition, ses) {
   if (headerPartitions.has(partition)) return;
   headerPartitions.add(partition);
+  const instanceId = partition.startsWith('persist:') ? partition.slice('persist:'.length) : partition;
   try {
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
+      if (killSwitchTripped.has(partition)) {
+        return callback({ cancel: true });
+      }
       details.requestHeaders['DNT'] = '1';
       details.requestHeaders['Sec-GPC'] = '1';
+      const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+      const geo = vpnGeoByInstance[instanceId];
+      if (inst && inst.proxy && inst.proxy.enabled && inst.proxy.autoMatchIp !== false && geo && geo.acceptLanguage) {
+        details.requestHeaders['Accept-Language'] = geo.acceptLanguage;
+      }
       callback({ requestHeaders: details.requestHeaders });
     });
   } catch {}
@@ -293,8 +588,17 @@ function applyPrivacyHeaders(partition, ses) {
 function applyPermissionHandlers(partition, ses) {
   if (permissionPartitions.has(partition)) return;
   permissionPartitions.add(partition);
+  const instanceId = partition.startsWith('persist:') ? partition.slice('persist:'.length) : partition;
   try {
     ses.setPermissionRequestHandler((_wc, permission, callback) => {
+      if (permission === 'geolocation') {
+        const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+        const geo = vpnGeoByInstance[instanceId];
+        if (inst && inst.proxy && inst.proxy.enabled) {
+          return callback(!!(inst.proxy.autoMatchIp !== false && geo && geo.lat != null && geo.lon != null));
+        }
+        return callback(false);
+      }
       if (permission === 'notifications') {
         return callback(state && state.settings ? state.settings.notifications !== false : true);
       }
@@ -304,8 +608,13 @@ function applyPermissionHandlers(partition, ses) {
       callback(false);
     });
     ses.setPermissionCheckHandler((_wc, permission) => {
-      if (permission === 'geolocation' && proxyAuthByPartition.has(partition)) {
-        return false;
+      if (permission === 'geolocation') {
+        const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+        const geo = vpnGeoByInstance[instanceId];
+        if (inst && inst.proxy && inst.proxy.enabled) {
+          return !!(inst.proxy.autoMatchIp !== false && geo && geo.lat != null && geo.lon != null);
+        }
+        if (proxyAuthByPartition.has(partition)) return false;
       }
       if (permission === 'notifications') {
         return state && state.settings ? state.settings.notifications !== false : true;
@@ -588,7 +897,10 @@ function createViewForTab(instance, tab) {
   applyPrivacyHeaders(partition, wc.session);
   applyPermissionHandlers(partition, wc.session);
   attachBlockerToPartition(partition, view);
-  if (instance.proxy && instance.proxy.enabled) applyProxyToInstance(instance);
+  applySpoofToWebContents(instance.instanceId, wc);
+  if (instance.proxy && instance.proxy.enabled && !vpnProcs.has(instance.instanceId) && vpnRuntimeStatus[instance.instanceId] !== 'connected') {
+    applyProxyToInstance(instance);
+  }
 
   const onNav = () => {
     try {
@@ -676,6 +988,8 @@ function sendUi() {
     bookmarks: state.bookmarks,
     audio: audioState,
     vpnStatus: vpnRuntimeStatus,
+    vpnError: vpnRuntimeError,
+    vpnGeo: vpnGeoByInstance,
     lockEnabled: !!loadLock().enabled,
   });
 }
@@ -739,6 +1053,8 @@ function setupIpc() {
     bookmarks: state.bookmarks,
     audio: audioState,
     vpnStatus: vpnRuntimeStatus,
+    vpnError: vpnRuntimeError,
+    vpnGeo: vpnGeoByInstance,
     lockEnabled: !!loadLock().enabled,
   }));
   ipcMain.on('switch-instance', (_e, id) => { if (typeof id === 'string') switchTo(id); });
@@ -800,7 +1116,7 @@ function setupIpc() {
         delete tabLastUsed[key];
       }
     }
-    stopWireproxy(instanceId);
+    stopVpnTunnel(instanceId);
     walletManager.delete(instanceId);
     try { fs.rmSync(path.join(userDataPath, 'wallets', instanceId), { recursive: true, force: true }); } catch {}
     state.instances = state.instances.filter((i) => i.instanceId !== instanceId);
@@ -965,14 +1281,21 @@ function setupIpc() {
     }
     if (payload.proxy !== undefined) {
       const p = payload.proxy;
+      const baseFlags = {
+        enabled: !!(p && p.enabled),
+        killSwitch: !(p && p.killSwitch === false),
+        autoMatchIp: !(p && p.autoMatchIp === false),
+        autoReconnect: !!(p && p.autoReconnect),
+        customTimezone: p && p.customTimezone ? String(p.customTimezone).trim() : '',
+        customLocale: p && p.customLocale ? String(p.customLocale).trim() : '',
+      };
       if (p && p.protocol === 'wireguard') {
         const wg = p.wireguard || {};
         if (p.enabled && (!wg.privateKey || !wg.publicKey || !wg.endpoint)) {
           return { ok: false, error: 'WireGuard requires PrivateKey, PublicKey, and Endpoint' };
         }
         inst.proxy = {
-          enabled: !!p.enabled,
-          killSwitch: p.killSwitch !== false,
+          ...baseFlags,
           protocol: 'wireguard',
           wireguard: {
             privateKey: String(wg.privateKey || '').trim(),
@@ -985,14 +1308,55 @@ function setupIpc() {
             allowedIps: String(wg.allowedIps || '0.0.0.0/0').trim(),
           },
         };
+      } else if (p && p.protocol === 'v2ray') {
+        const v2 = p.v2ray || {};
+        if (p.enabled && (!v2.config || !String(v2.config).trim())) {
+          return { ok: false, error: 'V2Ray / Xray requires a vless://, vmess://, trojan://, ss:// link or JSON config' };
+        }
+        inst.proxy = {
+          ...baseFlags,
+          protocol: 'v2ray',
+          v2ray: {
+            config: String(v2.config || '').trim(),
+            dns: String(v2.dns || '1.1.1.1').trim(),
+          },
+        };
+      } else if (p && p.protocol === 'openvpn') {
+        const ov = p.openvpn || {};
+        if (p.enabled && (!ov.ovpnConfig || !String(ov.ovpnConfig).trim())) {
+          return { ok: false, error: 'OpenVPN requires a .ovpn configuration' };
+        }
+        inst.proxy = {
+          ...baseFlags,
+          protocol: 'openvpn',
+          openvpn: {
+            ovpnConfig: String(ov.ovpnConfig || ''),
+            username: String(ov.username || '').trim(),
+            password: String(ov.password || ''),
+          },
+        };
+      } else if (p && p.protocol === 'ikev2') {
+        const ike = p.ikev2 || {};
+        if (p.enabled && (!ike.server || !ike.username || !ike.password)) {
+          return { ok: false, error: 'IKEv2 requires Server, Username, and Password' };
+        }
+        inst.proxy = {
+          ...baseFlags,
+          protocol: 'ikev2',
+          ikev2: {
+            server: String(ike.server || '').trim(),
+            username: String(ike.username || '').trim(),
+            password: String(ike.password || ''),
+            splitTunnel: !!ike.splitTunnel,
+          },
+        };
       } else if (p && p.host && p.port) {
         const port = Number(p.port);
         if (!Number.isInteger(port) || port <= 0 || port > 65535) {
           return { ok: false, error: 'Proxy port must be between 1 and 65535' };
         }
         inst.proxy = {
-          enabled: !!p.enabled,
-          killSwitch: p.killSwitch !== false,
+          ...baseFlags,
           protocol: ['socks5', 'https', 'http'].includes(p.protocol) ? p.protocol : 'socks5',
           host: String(p.host).trim().slice(0, 255),
           port,
@@ -1022,36 +1386,24 @@ function setupIpc() {
     const inst = state.instances.find((i) => i.instanceId === instanceId);
     if (!inst) return { ok: false, error: 'Profile not found' };
     await applyProxyToInstance(inst);
-    const ses = session.fromPartition('persist:' + instanceId);
-    try {
-      const res = await ses.fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
+    if (inst.proxy && inst.proxy.enabled && vpnRuntimeStatus[instanceId] !== 'connected') {
+      return { ok: false, error: vpnRuntimeError[instanceId] || 'VPN failed to connect' };
+    }
+    const geo = await syncGeoSpoofForInstance(inst);
+    if (geo) {
       return {
         ok: true,
-        ip: data.ip || 'Unknown',
-        country: data.country || '',
-        city: data.city || '',
-        org: data.org || '',
+        ip: geo.ip,
+        country: geo.countryCode || geo.country || '',
+        city: geo.city || '',
+        org: geo.isp || '',
+        timezone: geo.timezone || '',
+        locale: geo.locale || '',
+        latencyMs: geo.latencyMs || 0,
         proxyEnabled: !!(inst.proxy && inst.proxy.enabled),
       };
-    } catch (e) {
-      try {
-        const res2 = await ses.fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(8000) });
-        if (!res2.ok) throw new Error('HTTP ' + res2.status);
-        const data2 = await res2.json();
-        return {
-          ok: true,
-          ip: data2.ip || 'Unknown',
-          country: '',
-          city: '',
-          org: '',
-          proxyEnabled: !!(inst.proxy && inst.proxy.enabled),
-        };
-      } catch (e2) {
-        return { ok: false, error: (e2 && e2.message) || (e && e.message) || 'Connection failed' };
-      }
     }
+    return { ok: false, error: vpnRuntimeError[instanceId] || 'Connection failed' };
   });
   ipcMain.on('save-settings', (_e, settings) => {
     state.settings = { ...state.settings, ...(settings || {}) };
@@ -1308,6 +1660,7 @@ app.whenReady().then(() => {
   }));
   createWindow();
   initAdblock();
+  startVpnWatchdog();
   setInterval(sleepInactiveTabs, 60 * 1000);
 
   setInterval(() => {
@@ -1338,6 +1691,6 @@ app.whenReady().then(() => {
   }, 4000);
 });
 
-app.on('before-quit', () => { stopAllWireproxies(); saveStateNow(); });
+app.on('before-quit', () => { stopAllVpnTunnels(); saveStateNow(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
