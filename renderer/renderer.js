@@ -340,8 +340,16 @@ function renderToolbar() {
     }
   }
   if (!$('addressBar')) return;
-  if (!inst || !tab) { $('addressBar').value = ''; $('navBack').disabled = true; $('navForward').disabled = true; return; }
+  if (!inst || !tab) {
+    $('addressBar').value = '';
+    $('navBack').disabled = true;
+    $('navForward').disabled = true;
+    if ($('navReload')) $('navReload').classList.remove('spinning');
+    return;
+  }
   if (document.activeElement !== $('addressBar')) $('addressBar').value = tab.url || '';
+  const live = liveNav[inst.instanceId + '::' + tab.id];
+  if ($('navReload')) $('navReload').classList.toggle('spinning', !!(live && live.loading));
 }
 
 if ($('navBack')) $('navBack').onclick = () => { const inst = activeInstance(); const tab = activeTabOf(inst); if (inst && tab) window.api.navBack(inst.instanceId, tab.id); };
@@ -355,19 +363,21 @@ if ($('addressBar')) $('addressBar').addEventListener('keydown', (e) => {
 });
 
 if (window.api.onTabNavUpdate) window.api.onTabNavUpdate((data) => {
-  liveNav[data.instanceId + '::' + data.tabId] = { url: data.url, title: data.title };
+  liveNav[data.instanceId + '::' + data.tabId] = { url: data.url, title: data.title, loading: !!data.loading };
   updateStar();
   const inst = activeInstance();
   if (!inst || inst.instanceId !== data.instanceId) return;
   if (inst.activeTabId === data.tabId) {
     $('navBack').disabled = !data.canGoBack;
     $('navForward').disabled = !data.canGoForward;
+    if ($('navReload')) $('navReload').classList.toggle('spinning', !!data.loading);
     if (document.activeElement !== $('addressBar')) $('addressBar').value = data.url || '';
   }
   renderTabStrip();
 });
 
 let walletPopupInstanceId = null;
+let popupMode = null;
 function closeWalletPopup() {
   const el = $('walletPopup');
   if (el && !el.classList.contains('hidden')) {
@@ -378,9 +388,189 @@ function closeWalletPopup() {
     }
   }
   walletPopupInstanceId = null;
+  popupMode = null;
+}
+
+function renderPasswordsPopupBody(inst, status, list, filterText) {
+  const popup = $('walletPopup');
+  const st = status || { hasPassword: false, locked: false, autoFill: true };
+  if (st.locked) {
+    popup.innerHTML =
+      '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px"><h4 style="margin:0">Password Vault Locked</h4><button id="pwCloseBtn" class="wnet-mini-btn" title="Close">\u2715</button></div>' +
+      '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
+      '<p class="muted" style="font-size:11.5px">Saved passwords are encrypted and auto-fill is disabled until you unlock the vault.</p>' +
+      '<label>Vault Password</label>' +
+      '<input id="pwUnlockInput" type="password" placeholder="Enter vault password" />' +
+      '<p id="pwUnlockErr" class="error" style="margin:2px 0;font-size:11px"></p>' +
+      '<button class="primary" id="pwUnlockBtn" style="margin-top:6px">Unlock</button>';
+    if ($('pwCloseBtn')) $('pwCloseBtn').onclick = () => closeWalletPopup();
+    const doUnlock = async () => {
+      const r = await window.api.pwUnlock(inst.instanceId, $('pwUnlockInput').value);
+      if (!r.ok) { $('pwUnlockErr').textContent = r.error || 'Incorrect password'; return; }
+      renderPasswordsPopupBody(inst, r.status, r.list, '');
+    };
+    if ($('pwUnlockBtn')) $('pwUnlockBtn').onclick = doUnlock;
+    if ($('pwUnlockInput')) {
+      $('pwUnlockInput').focus();
+      $('pwUnlockInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') doUnlock(); });
+    }
+    return;
+  }
+
+  const q = String(filterText || '').trim().toLowerCase();
+  const filtered = (list || []).filter((e) =>
+    !q || String(e.origin || '').toLowerCase().includes(q) || String(e.username || '').toLowerCase().includes(q)
+  );
+  const rows = filtered.length ? filtered.map((e, idx) =>
+    '<div class="wnet-card" style="padding:7px 8px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px">' +
+        '<div style="min-width:0;flex:1">' +
+          '<div style="font-size:11.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(e.origin) + '</div>' +
+          '<div class="muted" style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(e.username || '(no username)') + '</div>' +
+        '</div>' +
+        '<div class="wnet-actions">' +
+          '<button class="wnet-mini-btn pwCopyUser" data-idx="' + idx + '" title="Copy username">User</button>' +
+          '<button class="wnet-mini-btn pwCopyPass" data-idx="' + idx + '" title="Copy password">Pass</button>' +
+          '<button class="wnet-mini-btn pwToggleShow" data-idx="' + idx + '" title="Show/Hide">&#128065;</button>' +
+          '<button class="wnet-mini-btn danger pwDel" data-idx="' + idx + '" title="Delete">\u2715</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="pwReveal hidden" data-idx="' + idx + '" style="margin-top:4px;font-size:11px;word-break:break-all;background:#0f1115;padding:4px 6px;border-radius:4px"><code>' + esc(e.password) + '</code></div>' +
+    '</div>'
+  ).join('') : '<p class="muted" style="font-size:11.5px">No saved passwords for this profile yet.</p>';
+
+  popup.innerHTML =
+    '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">' +
+      '<h4 style="margin:0">Saved Passwords</h4>' +
+      '<div style="display:flex;gap:4px">' +
+        (st.hasPassword ? '<button id="pwLockNowBtn" class="wnet-mini-btn" title="Lock Vault">Lock</button>' : '') +
+        '<button id="pwCloseBtn" class="wnet-mini-btn" title="Close">\u2715</button>' +
+      '</div>' +
+    '</div>' +
+    '<p class="muted" style="font-size:11px;margin-top:0;margin-bottom:6px">Profile: ' + esc(inst.label || '') + '</p>' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:6px 8px;background:#141720;border-radius:6px;border:1px solid var(--line)">' +
+      '<label style="display:flex;align-items:center;gap:6px;font-size:11px;margin:0;cursor:pointer"><input id="pwAutoFillChk" type="checkbox" ' + (st.autoFill ? 'checked' : '') + ' style="width:auto;margin:0" /> Auto-fill on sites</label>' +
+      '<button class="wnet-mini-btn" id="pwToggleSec">' + (st.hasPassword ? 'Password: ON' : 'Set Password') + '</button>' +
+    '</div>' +
+    '<div id="pwSecForm" class="wadd-net-form hidden" style="margin-bottom:8px">' +
+      (st.hasPassword ? '<input id="pwCurPass" type="password" placeholder="Current Vault Password" />' : '') +
+      '<input id="pwNewVaultPass" type="password" placeholder="' + (st.hasPassword ? 'New Vault Password (min 4 chars)' : 'Vault Password (min 4 chars)') + '" />' +
+      '<p id="pwSecErr" class="error" style="margin:2px 0;font-size:11px"></p>' +
+      '<div style="display:flex;gap:6px">' +
+        '<button class="primary" id="pwSaveVaultPass" style="flex:1">' + (st.hasPassword ? 'Change Password' : 'Protect with Password') + '</button>' +
+        (st.hasPassword ? '<button class="ghost danger" id="pwRemoveVaultPass">Remove</button>' : '') +
+      '</div>' +
+    '</div>' +
+    '<div style="display:flex;gap:6px;margin-bottom:8px">' +
+      '<input id="pwSearch" placeholder="Search site or username..." value="' + esc(filterText || '') + '" style="flex:1;margin:0" />' +
+      '<button class="wnet-mini-btn" id="pwToggleAdd" style="padding:0 10px">+ Add</button>' +
+    '</div>' +
+    '<div id="pwAddForm" class="wadd-net-form hidden" style="margin-bottom:8px">' +
+      '<input id="pwNewOrigin" placeholder="Site URL (https://...)" dir="ltr" />' +
+      '<input id="pwNewUser" placeholder="Username / Email" dir="ltr" />' +
+      '<input id="pwNewPass" type="password" placeholder="Password" dir="ltr" />' +
+      '<p id="pwAddErr" class="error" style="margin:2px 0;font-size:11px"></p>' +
+      '<button class="primary" id="pwSaveNew">Save</button>' +
+    '</div>' +
+    '<div id="pwList" style="max-height:280px;overflow:auto">' + rows + '</div>';
+
+  if ($('pwCloseBtn')) $('pwCloseBtn').onclick = () => closeWalletPopup();
+  if ($('pwLockNowBtn')) {
+    $('pwLockNowBtn').onclick = async () => {
+      const nextSt = await window.api.pwLock();
+      renderPasswordsPopupBody(inst, nextSt, [], '');
+    };
+  }
+  if ($('pwAutoFillChk')) {
+    $('pwAutoFillChk').onchange = async () => {
+      const nextSt = await window.api.pwSetAutoFill($('pwAutoFillChk').checked);
+      st.autoFill = nextSt.autoFill;
+    };
+  }
+  if ($('pwToggleSec')) $('pwToggleSec').onclick = () => $('pwSecForm').classList.toggle('hidden');
+  if ($('pwSaveVaultPass')) {
+    $('pwSaveVaultPass').onclick = async () => {
+      const cur = $('pwCurPass') ? $('pwCurPass').value : '';
+      const nxt = $('pwNewVaultPass').value;
+      const r = await window.api.pwSetPassword(inst.instanceId, cur, nxt);
+      if (!r.ok) { $('pwSecErr').textContent = r.error || 'Failed'; return; }
+      renderPasswordsPopupBody(inst, r.status, r.list, $('pwSearch') ? $('pwSearch').value : '');
+    };
+  }
+  if ($('pwRemoveVaultPass')) {
+    $('pwRemoveVaultPass').onclick = async () => {
+      const cur = $('pwCurPass') ? $('pwCurPass').value : '';
+      const r = await window.api.pwRemovePassword(inst.instanceId, cur);
+      if (!r.ok) { $('pwSecErr').textContent = r.error || 'Incorrect current password'; return; }
+      renderPasswordsPopupBody(inst, r.status, r.list, $('pwSearch') ? $('pwSearch').value : '');
+    };
+  }
+  if ($('pwSearch')) {
+    $('pwSearch').oninput = () => {
+      const val = $('pwSearch').value;
+      renderPasswordsPopupBody(inst, st, list, val);
+      const s = $('pwSearch');
+      if (s) { s.focus(); s.setSelectionRange(val.length, val.length); }
+    };
+  }
+  if ($('pwToggleAdd')) $('pwToggleAdd').onclick = () => $('pwAddForm').classList.toggle('hidden');
+  if ($('pwSaveNew')) {
+    $('pwSaveNew').onclick = async () => {
+      const r = await window.api.pwUpsert(inst.instanceId, $('pwNewOrigin').value, $('pwNewUser').value, $('pwNewPass').value);
+      if (!r.ok) { $('pwAddErr').textContent = r.error || 'Failed to save'; return; }
+      renderPasswordsPopupBody(inst, r.status || st, r.list, $('pwSearch') ? $('pwSearch').value : '');
+    };
+  }
+  popup.querySelectorAll('.pwCopyUser').forEach((btn) => {
+    btn.onclick = async () => {
+      const item = filtered[Number(btn.dataset.idx)];
+      if (!item) return;
+      try { await navigator.clipboard.writeText(item.username || ''); btn.textContent = 'OK'; setTimeout(() => { btn.textContent = 'User'; }, 1000); } catch {}
+    };
+  });
+  popup.querySelectorAll('.pwCopyPass').forEach((btn) => {
+    btn.onclick = async () => {
+      const item = filtered[Number(btn.dataset.idx)];
+      if (!item) return;
+      try { await navigator.clipboard.writeText(item.password || ''); btn.textContent = 'OK'; setTimeout(() => { btn.textContent = 'Pass'; }, 1000); } catch {}
+    };
+  });
+  popup.querySelectorAll('.pwToggleShow').forEach((btn) => {
+    btn.onclick = () => {
+      const box = popup.querySelector('.pwReveal[data-idx="' + btn.dataset.idx + '"]');
+      if (box) box.classList.toggle('hidden');
+    };
+  });
+  popup.querySelectorAll('.pwDel').forEach((btn) => {
+    btn.onclick = async () => {
+      const item = filtered[Number(btn.dataset.idx)];
+      if (!item) return;
+      const r = await window.api.pwDelete(inst.instanceId, item.origin, item.username);
+      renderPasswordsPopupBody(inst, r.status || st, r.list, $('pwSearch') ? $('pwSearch').value : '');
+    };
+  });
+}
+
+async function togglePasswordsPopup() {
+  const popup = $('walletPopup');
+  if (!popup) return;
+  if (!popup.classList.contains('hidden') && popupMode === 'passwords') { closeWalletPopup(); return; }
+  popupMode = 'passwords';
+  const inst = activeInstance();
+  if (!inst) return;
+  if ($('activityPanel') && !$('activityPanel').classList.contains('hidden')) {
+    $('activityPanel').classList.add('hidden');
+  }
+  if (vpnPopupOpen) closeVpnPopup();
+  walletPopupInstanceId = inst.instanceId;
+  const res = await window.api.pwList(inst.instanceId);
+  renderPasswordsPopupBody(inst, res.status, res.list, '');
+  popup.classList.remove('hidden');
+  window.api.setRightPanel(340);
 }
 
 let expandedGasChainId = null;
+let editingNetworkChainId = null;
 let showAddNetworkForm = false;
 
 function renderWalletPopupBody(inst, st) {
@@ -406,15 +596,37 @@ function renderWalletPopupBody(inst, st) {
       const g = gasByChain[n.chainId] || {};
       const hasGas = g.gasCapGwei != null || g.maxFeeGwei != null || g.priorityFeeGwei != null || g.gasLimit != null;
       const isExpanded = expandedGasChainId === n.chainId;
+      const isEditing = editingNetworkChainId === n.chainId;
       return '<div class="wnet-card">' +
         '<div class="wnet-row">' +
           '<span>' + esc(n.name) + (n.testnet ? ' <i>(Testnet)</i>' : '') + '</span>' +
           '<div class="wnet-actions">' +
+            '<button class="wnet-mini-btn wpNetEdit" data-chain="' + esc(n.chainId) + '" title="Edit network">&#9998;</button>' +
             '<button class="wnet-mini-btn wpGasToggle" data-chain="' + esc(n.chainId) + '" title="Gas settings">' + (hasGas ? '\u2699*' : '\u2699') + '</button>' +
             '<button class="wnet-mini-btn danger wpNetDel" data-chain="' + esc(n.chainId) + '" title="Remove network">\u2715</button>' +
             '<label class="switch"><input type="checkbox" data-chain="' + esc(n.chainId) + '" class="wpAutoSign" ' + (on ? 'checked' : '') + ' /><span class="slider"></span></label>' +
           '</div>' +
         '</div>' +
+        (isEditing ? (
+          '<div class="wnet-gas-form wpNetEditForm" data-chain="' + esc(n.chainId) + '">' +
+            '<label style="font-size:10.5px">Network Name</label>' +
+            '<input class="enName" value="' + esc(n.name || '') + '" placeholder="Network Name" />' +
+            '<label style="font-size:10.5px">RPC URL</label>' +
+            '<input class="enRpc" value="' + esc(n.rpc || '') + '" placeholder="https://..." dir="ltr" />' +
+            '<div class="wnet-gas-grid">' +
+              '<div><label>Chain ID</label><input class="enChainId" type="number" min="1" value="' + esc(n.chainId) + '" /></div>' +
+              '<div><label>Symbol</label><input class="enSymbol" value="' + esc(n.symbol || '') + '" /></div>' +
+            '</div>' +
+            '<label style="font-size:10.5px;margin-top:4px">Explorer URL</label>' +
+            '<input class="enExplorer" value="' + esc(n.explorer || '') + '" placeholder="https://... (optional)" dir="ltr" />' +
+            '<label style="display:flex;align-items:center;gap:6px;font-size:11.5px;margin:4px 0 6px"><input class="enTestnet" type="checkbox" ' + (n.testnet ? 'checked' : '') + ' style="width:auto;margin:0" /> Testnet</label>' +
+            '<p class="error enErr" style="margin:2px 0;font-size:11px"></p>' +
+            '<div style="display:flex;gap:6px;margin-top:4px">' +
+              '<button class="primary wpSaveNetEdit" data-chain="' + esc(n.chainId) + '" style="flex:1;padding:6px">Save Network</button>' +
+              '<button class="ghost wpCancelNetEdit" style="padding:6px 10px">Cancel</button>' +
+            '</div>' +
+          '</div>'
+        ) : '') +
         (isExpanded ? (
           '<div class="wnet-gas-form" data-chain="' + esc(n.chainId) + '">' +
             '<div class="wnet-gas-grid">' +
@@ -431,7 +643,10 @@ function renderWalletPopupBody(inst, st) {
     body =
       '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px"><h4 style="margin:0">Profile Wallet</h4><button id="wpCloseBtn" class="wnet-mini-btn" title="Close">\u2715</button></div>' +
       '<p class="muted" style="font-size:11px;margin-top:0">' + esc(inst.label || '') + '</p>' +
-      '<code class="addr" style="display:block;margin-bottom:10px">' + esc(st.address) + '</code>' +
+      '<div style="display:flex;align-items:center;gap:6px;margin-bottom:10px">' +
+        '<code class="addr" style="flex:1;margin:0;overflow:hidden;text-overflow:ellipsis">' + esc(st.address) + '</code>' +
+        '<button class="wnet-mini-btn" id="wpCopyAddr" title="Copy address" style="flex-shrink:0;padding:4px 8px">Copy</button>' +
+      '</div>' +
       '<label style="font-size:11px">Active Network</label>' +
       '<select id="wpActiveChain">' + chainOpts + '</select>' +
       '<label style="font-size:11px">Default Gas Cap (gwei)</label>' +
@@ -455,7 +670,6 @@ function renderWalletPopupBody(inst, st) {
         '</div>'
       ) : '') +
       '<div id="wpNets" style="margin:4px 0 10px">' + netRows + '</div>' +
-      '<button class="ghost" id="wpReveal">Reveal Private Key</button>' +
       '<button class="ghost danger" id="wpRemove">Remove Profile Wallet</button>';
   }
   popup.innerHTML = body;
@@ -467,6 +681,15 @@ function renderWalletPopupBody(inst, st) {
       else $('wpErr').textContent = r.error;
     };
   } else {
+    if ($('wpCopyAddr')) {
+      $('wpCopyAddr').onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(st.address);
+          $('wpCopyAddr').textContent = 'Copied!';
+          setTimeout(() => { if ($('wpCopyAddr')) $('wpCopyAddr').textContent = 'Copy'; }, 1200);
+        } catch {}
+      };
+    }
     $('wpActiveChain').onchange = async () => {
       const st2 = await window.api.walletSetChain(inst.instanceId, Number($('wpActiveChain').value));
       renderWalletPopupBody(inst, st2);
@@ -491,10 +714,42 @@ function renderWalletPopupBody(inst, st) {
         renderWalletPopupBody(inst, res.state);
       };
     }
+    popup.querySelectorAll('.wpNetEdit').forEach((btn) => {
+      btn.onclick = () => {
+        const cid = Number(btn.dataset.chain);
+        editingNetworkChainId = editingNetworkChainId === cid ? null : cid;
+        if (editingNetworkChainId === cid) expandedGasChainId = null;
+        renderWalletPopupBody(inst, st);
+      };
+    });
+    popup.querySelectorAll('.wpCancelNetEdit').forEach((btn) => {
+      btn.onclick = () => {
+        editingNetworkChainId = null;
+        renderWalletPopupBody(inst, st);
+      };
+    });
+    popup.querySelectorAll('.wpSaveNetEdit').forEach((btn) => {
+      btn.onclick = async () => {
+        const oldCid = Number(btn.dataset.chain);
+        const form = btn.closest('.wpNetEditForm');
+        const res = await window.api.walletUpdateNetwork(inst.instanceId, oldCid, {
+          name: form.querySelector('.enName').value,
+          rpc: form.querySelector('.enRpc').value,
+          chainId: Number(form.querySelector('.enChainId').value),
+          symbol: form.querySelector('.enSymbol').value,
+          explorer: form.querySelector('.enExplorer').value,
+          testnet: form.querySelector('.enTestnet').checked,
+        });
+        if (!res.ok) { form.querySelector('.enErr').textContent = res.error || 'Failed to update network'; return; }
+        editingNetworkChainId = null;
+        renderWalletPopupBody(inst, res.state);
+      };
+    });
     popup.querySelectorAll('.wpGasToggle').forEach((btn) => {
       btn.onclick = () => {
         const cid = Number(btn.dataset.chain);
         expandedGasChainId = expandedGasChainId === cid ? null : cid;
+        if (expandedGasChainId === cid) editingNetworkChainId = null;
         renderWalletPopupBody(inst, st);
       };
     });
@@ -535,25 +790,6 @@ function renderWalletPopupBody(inst, st) {
         refreshActivityButton();
       };
     });
-    $('wpReveal').onclick = async () => {
-      let password;
-      if (ui.lockEnabled) {
-        closeWalletPopup();
-        openModal('<h3>Enter App Lock Password</h3><input id="rkPass" type="password" placeholder="Password" /><p id="rkErr" class="error"></p><button class="primary" id="rkOk">Reveal</button><button class="ghost" id="rkNo">Cancel</button>');
-        $('rkNo').onclick = closeModal;
-        $('rkOk').onclick = async () => {
-          password = $('rkPass').value;
-          const r = await window.api.walletRevealKey(inst.instanceId, password);
-          if (!r.ok) { $('rkErr').textContent = r.error || 'Incorrect password'; return; }
-          closeModal();
-          if (r.key) alert('Private key for this profile:\n' + r.key + '\n\nNever share this with anyone.');
-        };
-        setTimeout(() => $('rkPass').focus(), 50);
-        return;
-      }
-      const r = await window.api.walletRevealKey(inst.instanceId);
-      if (r.ok && r.key) alert('Private key for this profile:\n' + r.key + '\n\nNever share this with anyone.');
-    };
     $('wpRemove').onclick = async () => {
       if (confirm('Remove wallet from this profile? If you have not backed up your private key, it cannot be recovered.')) {
         await window.api.walletRemove(inst.instanceId);
@@ -567,7 +803,9 @@ function renderWalletPopupBody(inst, st) {
 async function toggleWalletPopup() {
   const popup = $('walletPopup');
   if (!popup) return;
-  if (!popup.classList.contains('hidden')) { closeWalletPopup(); return; }
+  if (popup.classList.contains('hidden')) { /* open */ }
+  else if (popupMode === 'wallet') { closeWalletPopup(); return; }
+  popupMode = 'wallet';
   const inst = activeInstance();
   if (!inst) return;
   if ($('activityPanel') && !$('activityPanel').classList.contains('hidden')) {
@@ -588,7 +826,7 @@ if ($('walletPopup')) {
 document.addEventListener('click', (e) => {
   const popup = $('walletPopup');
   if (popup && !popup.classList.contains('hidden')) {
-    if (!e.composedPath().includes(popup) && e.target.id !== 'btnWalletProfile') closeWalletPopup();
+    if (!e.composedPath().includes(popup) && e.target.id !== 'btnWalletProfile' && e.target.id !== 'btnPasswords') closeWalletPopup();
   }
   const vp = $('vpnPopup');
   if (vp && !vp.classList.contains('hidden')) {
@@ -638,6 +876,29 @@ function renderVpnPopup() {
     infoHtml = '<div class="vpn-popup-card"><div class="muted" style="font-size:12px">No VPN configured for this profile yet.</div></div>';
   }
 
+  const fp = inst.fingerprint;
+  const fpEnabled = !!(fp && fp.enabled);
+  const fpCardHtml =
+    '<div class="vpn-popup-card" style="margin-top:10px">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
+        '<span class="muted" style="font-size:11.5px">Fingerprint</span>' +
+        '<b style="font-size:11.5px;color:' + (fpEnabled ? '#3ecf8e' : 'var(--muted)') + '">' + (fpEnabled ? 'ACTIVE' : 'DEFAULT') + '</b>' +
+      '</div>' +
+      (fpEnabled ? (
+        '<div style="font-size:11.5px;line-height:1.45;word-break:break-word">' +
+          '<div><b>Browser:</b> ' + esc((fp.browser && fp.browser.engine) || 'Chrome') + ' · ' + esc((fp.browser && fp.browser.platform) || 'Win32') + '</div>' +
+          '<div><b>Screen:</b> ' + esc((fp.screen && fp.screen.width) || 1920) + 'x' + esc((fp.screen && fp.screen.height) || 1080) + ' (' + esc((fp.screen && fp.screen.colorDepth) || 24) + '-bit)</div>' +
+          '<div><b>Hardware:</b> ' + esc((fp.hardware && fp.hardware.hardwareConcurrency) || 12) + ' cores · ' + esc((fp.hardware && fp.hardware.deviceMemory) || '16') + ' GB</div>' +
+          '<div><b>Canvas:</b> ' + esc((fp.canvas && fp.canvas.toDataURL) || '-') + ' [' + esc((fp.canvas && fp.canvas.getImageData) || '-') + ']</div>' +
+          '<div><b>WebGL:</b> ' + esc((fp.webgl && fp.webgl.vendor) || '-') + ' (' + esc((fp.webgl && fp.webgl.extensions) || 40) + ' ext)</div>' +
+          '<div><b>Audio / Math:</b> ' + esc(String((fp.audio && fp.audio.startRendering) || '-').slice(0, 9)) + ' · ' + esc((fp.math && fp.math.seed) || '-') + '</div>' +
+          '<div><b>WebRTC / AdB:</b> ' + esc((fp.scripts && fp.scripts.webrtc) || 'masked') + ' / ' + esc((fp.scripts && fp.scripts.adblock) || 'disabled') + '</div>' +
+        '</div>'
+      ) : (
+        '<div class="muted" style="font-size:11.5px">Using default Chromium fingerprint.</div>'
+      )) +
+    '</div>';
+
   vp.innerHTML =
     '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
       '<h4 style="margin:0;font-size:14px">Profile VPN</h4>' +
@@ -655,6 +916,11 @@ function renderVpnPopup() {
     ) : '') +
     (p && isOn ? '<button class="vpn-popup-btn ghost" id="vpCheckBtn">Sync IP Fingerprint &amp; Test</button>' : '') +
     '<button class="vpn-popup-btn ghost" id="vpEditBtn">Edit VPN / Protocol Settings</button>' +
+    fpCardHtml +
+    (fp && fp.enabled
+      ? '<button class="vpn-popup-btn disconnect" id="vpToggleFpBtn">Turn Fingerprint OFF</button>'
+      : '<button class="vpn-popup-btn connect" id="vpToggleFpBtn">Turn Fingerprint ON</button>') +
+    '<button class="vpn-popup-btn ghost" id="vpEditFpBtn">Edit / Generate Fingerprint</button>' +
     '<p id="vpMsg" class="muted" style="font-size:11.5px;margin:8px 0 0"></p>';
 
   if ($('vpClose')) $('vpClose').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); };
@@ -685,10 +951,22 @@ function renderVpnPopup() {
     closeVpnPopup();
     openProfileModal(inst.instanceId, 'proxy');
   };
+  if ($('vpEditFpBtn')) $('vpEditFpBtn').onclick = (e) => {
+    e.stopPropagation();
+    closeVpnPopup();
+    openProfileModal(inst.instanceId, 'fingerprint');
+  };
+  if ($('vpToggleFpBtn')) $('vpToggleFpBtn').onclick = async (e) => {
+    e.stopPropagation();
+    $('vpToggleFpBtn').disabled = true;
+    await window.api.toggleProfileFingerprint(inst.instanceId);
+    renderVpnPopup();
+  };
 }
 
 if ($('vpnPopup')) $('vpnPopup').onclick = (e) => e.stopPropagation();
 if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); toggleWalletPopup(); };
+if ($('btnPasswords')) $('btnPasswords').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); togglePasswordsPopup(); };
 if ($('btnProfileVpn')) {
   $('btnProfileVpn').onclick = (e) => {
     e.stopPropagation();
@@ -710,23 +988,61 @@ if ($('btnProfileVpn')) {
   };
 }
 
+if (window.api.onPwSavePrompt) window.api.onPwSavePrompt((req) => {
+  const title = req.isUpdate ? 'Update Saved Password?' : 'Save Password?';
+  const body =
+    '<h3>' + title + '</h3>' +
+    '<p class="muted" style="font-size:11px;margin-top:0">Profile: ' + esc(req.profileLabel || '') + '</p>' +
+    '<p>Site: <b>' + esc(req.origin) + '</b></p>' +
+    '<p>Username: <b>' + esc(req.username || '(none)') + '</b></p>' +
+    '<div style="display:flex;gap:8px;margin-top:12px">' +
+      '<button class="primary" id="pwPromptSave" style="flex:1">Save</button>' +
+      '<button class="ghost" id="pwPromptNever">Never for this site</button>' +
+      '<button class="ghost" id="pwPromptDismiss">Not Now</button>' +
+    '</div>';
+  openModal(body);
+  $('pwPromptSave').onclick = () => { window.api.pwSaveDecision(req.id, 'save'); closeModal(); };
+  $('pwPromptNever').onclick = () => { window.api.pwSaveDecision(req.id, 'never'); closeModal(); };
+  $('pwPromptDismiss').onclick = () => { window.api.pwSaveDecision(req.id, 'dismiss'); closeModal(); };
+});
+
 if (window.api.onWalletConfirmRequest) window.api.onWalletConfirmRequest((req) => {
   const tag = '<p class="muted" style="font-size:11px;margin-top:0">Profile: ' + esc(req.profileLabel || '') + '</p>';
   let body;
   if (req.kind === 'connect') {
     body = '<h3>Wallet Connection Request</h3>' + tag + '<p>Site <b>' + esc(req.origin) + '</b> wants to access this profile\'s wallet address.</p>';
+  } else if (req.kind === 'add-chain') {
+    body =
+      '<h3>Add Network Request</h3>' + tag +
+      '<p>Site <b>' + esc(req.origin) + '</b> wants to add and switch to a network:</p>' +
+      '<p>Name: <b>' + esc(req.netName) + '</b> (Chain ID: ' + esc(req.chainId) + ')</p>' +
+      '<p>Symbol: ' + esc(req.symbol || 'ETH') + '</p>' +
+      '<p style="word-break:break-all">RPC: <code>' + esc(req.rpc || '') + '</code></p>';
+  } else if (req.kind === 'switch-chain') {
+    body =
+      '<h3>Switch Network Request</h3>' + tag +
+      '<p>Site <b>' + esc(req.origin) + '</b> wants to switch to <b>' + esc(req.netName) + '</b> (Chain ID: ' + esc(req.chainId) + ').</p>';
   } else if (req.kind === 'tx') {
+    const hasData = req.data && req.data !== '0x';
     body =
       '<h3>Confirm Transaction</h3>' + tag +
       '<p>From: <b>' + esc(req.origin) + '</b></p>' +
       '<p>Network: ' + esc(req.netName) + '</p>' +
       '<p>To: <code class="addr">' + esc(req.to) + '</code></p>' +
       '<p>Value: ' + esc(req.valueFormatted || ('0 ' + (req.symbol || ''))) + '</p>' +
+      (hasData ? '<p style="color:#f5a623">Contract Calldata: <code style="word-break:break-all">' + esc(String(req.data).slice(0, 120)) + (String(req.data).length > 120 ? '...' : '') + '</code></p>' : '') +
       '<p>Current Gas Price: ' + esc(req.gasPriceGwei) + ' gwei' + (req.overCap ? ' <b style="color:#ff6b6b">(Above your configured cap)</b>' : '') + '</p>';
   } else if (req.kind === 'sign') {
     body = '<h3>Confirm Message Signature</h3>' + tag + '<p>From: <b>' + esc(req.origin) + '</b></p><p style="word-break:break-all">' + esc(req.message || '') + '</p>';
   } else {
-    body = '<h3>Confirm Signature</h3>' + tag + '<p>Site <b>' + esc(req.origin) + '</b> requests a Typed Data signature.</p>';
+    const isPermit = /permit|order/i.test(req.primaryType || '');
+    body =
+      '<h3>Confirm Typed Data Signature</h3>' + tag +
+      '<p>Site <b>' + esc(req.origin) + '</b> requests an EIP-712 signature.</p>' +
+      (req.domainName ? '<p>Domain: <b>' + esc(req.domainName) + '</b></p>' : '') +
+      (req.verifyingContract ? '<p>Contract: <code class="addr">' + esc(req.verifyingContract) + '</code></p>' : '') +
+      (req.primaryType ? '<p>Type: <b' + (isPermit ? ' style="color:#f5a623"' : '') + '>' + esc(req.primaryType) + (isPermit ? ' (Token/Order Approval!)' : '') + '</b></p>' : '') +
+      (req.messagePreview ? '<pre style="max-height:140px;overflow:auto;background:#0f1115;padding:6px;border-radius:6px;font-size:11px">' + esc(req.messagePreview) + '</pre>' : '');
   }
   activeWalletConfirmId = req.id;
   openModal(body + '<button class="primary" id="waApprove">Approve</button><button class="ghost" id="waReject">Reject</button>');
@@ -776,6 +1092,80 @@ if (window.api.onAskDelete) {
     }
   });
 }
+
+function openBroadcastUrlModal() {
+  const list = ui.instances || [];
+  const count = list.length;
+  const vpnOn = list.filter((i) => i.proxy && i.proxy.enabled).length;
+  const fpOn = list.filter((i) => i.fingerprint && i.fingerprint.enabled).length;
+  openModal(
+    '<h3>Open / Close URL in All Profiles</h3>' +
+    '<p class="muted" style="font-size:12px;margin-bottom:10px">Paste a link or domain to open or close it simultaneously across all ' + count + ' profile' + (count === 1 ? '' : 's') + '.</p>' +
+    '<input id="bcastUrl" dir="ltr" placeholder="https://example.com" />' +
+    '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0 8px;cursor:pointer">' +
+      '<input id="bcastNewTab" type="checkbox" checked style="width:auto;margin:0" /> Open in a new tab on each profile' +
+    '</label>' +
+    '<div style="display:flex;gap:8px;margin:6px 0 10px;flex-wrap:wrap">' +
+      '<button type="button" class="' + (vpnOn > 0 ? 'ghost danger' : 'ghost') + '" id="bcastToggleVpn" style="flex:1">' + (vpnOn > 0 ? ('Turn All VPN OFF (' + vpnOn + ')') : 'Turn All VPN ON') + '</button>' +
+      '<button type="button" class="' + (fpOn > 0 ? 'ghost danger' : 'ghost') + '" id="bcastToggleFp" style="flex:1">' + (fpOn > 0 ? ('Turn All Fingerprint OFF (' + fpOn + ')') : 'Turn All Fingerprint ON') + '</button>' +
+    '</div>' +
+    '<p id="bcastErr" class="error"></p>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">' +
+      '<button class="ghost" id="bcastCancel">Cancel</button>' +
+      '<button class="ghost danger" id="bcastCloseAll">Close in All Profiles</button>' +
+      '<button class="primary" id="bcastGo">Open in All Profiles</button>' +
+    '</div>'
+  );
+  const inp = $('bcastUrl');
+  const setBusy = (b) => {
+    $('bcastGo').disabled = b;
+    $('bcastCloseAll').disabled = b;
+    $('bcastToggleVpn').disabled = b;
+    $('bcastToggleFp').disabled = b;
+  };
+  const submitOpen = async () => {
+    const val = inp.value.trim();
+    if (!val) { $('bcastErr').textContent = 'Please paste a URL'; return; }
+    setBusy(true);
+    const res = await window.api.openUrlAllProfiles(val, $('bcastNewTab').checked);
+    setBusy(false);
+    if (!res || !res.ok) { $('bcastErr').textContent = (res && res.error) || 'Failed to open URL'; return; }
+    closeModal();
+  };
+  const submitClose = async () => {
+    const val = inp.value.trim();
+    if (!val) { $('bcastErr').textContent = 'Please paste a URL'; return; }
+    setBusy(true);
+    const res = await window.api.closeUrlAllProfiles(val);
+    setBusy(false);
+    if (!res || !res.ok) { $('bcastErr').textContent = (res && res.error) || 'Failed to close URL'; return; }
+    closeModal();
+  };
+  $('bcastToggleVpn').onclick = async () => {
+    const nextOn = !(ui.instances || []).some((i) => i.proxy && i.proxy.enabled);
+    setBusy(true);
+    const res = await window.api.setAllVpn(nextOn);
+    setBusy(false);
+    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle VPN'; return; }
+    (ui.instances || []).forEach((i) => { if (i.proxy) i.proxy.enabled = nextOn; });
+    openBroadcastUrlModal();
+  };
+  $('bcastToggleFp').onclick = async () => {
+    const nextOn = !(ui.instances || []).some((i) => i.fingerprint && i.fingerprint.enabled);
+    setBusy(true);
+    const res = await window.api.setAllFingerprint(nextOn);
+    setBusy(false);
+    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle Fingerprint'; return; }
+    (ui.instances || []).forEach((i) => { if (i.fingerprint) i.fingerprint.enabled = nextOn; });
+    openBroadcastUrlModal();
+  };
+  $('bcastCancel').onclick = closeModal;
+  $('bcastGo').onclick = submitOpen;
+  $('bcastCloseAll').onclick = submitClose;
+  inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submitOpen(); } };
+  setTimeout(() => inp.focus(), 40);
+}
+if ($('btnBrand')) $('btnBrand').onclick = openBroadcastUrlModal;
 
 function parseWindscribeInput(raw) {
   const txt = String(raw || '').replace(/[\u200B-\u200F\uFEFF]/g, '').replace(/\r\n/g, '\n').trim();
@@ -908,6 +1298,66 @@ function openProfileModal(instanceId, activeTab) {
         ikev2: {},
       };
 
+  const defaultFpDraft = () => ({
+    enabled: false,
+    preset: 'chrome-131-win',
+    canvas: { toDataURL: 'e1561ec7', getImageData: '0, 127, 255' },
+    webgl: {
+      vendor: 'Google Inc. (NVIDIA)',
+      renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+      extensions: 40,
+    },
+    audio: { startRendering: '35.749972093850374' },
+    fonts: { measureText: '48 / 101' },
+    browser: {
+      headersUa: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      jsUa: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      engine: 'Chrome',
+      platform: 'Win32',
+    },
+    screen: {
+      colorDepth: 24,
+      pixelDepth: 24,
+      width: 1920,
+      height: 1080,
+      availWidth: 1920,
+      availHeight: 1032,
+      top: 0,
+      left: 0,
+      availTop: 0,
+      availLeft: 0,
+      windowWidth: 1904,
+      windowHeight: 1032,
+    },
+    hardware: {
+      hardwareConcurrency: 12,
+      deviceMemory: '16',
+      maxTouchPoints: 0,
+      architecture: 'x86',
+    },
+    math: { seed: 'b7d84261' },
+    scripts: { webrtc: 'masked', adblock: 'disabled' },
+  });
+
+  const mergeFpDraft = (src) => {
+    const def = defaultFpDraft();
+    if (!src) return def;
+    return {
+      ...def,
+      ...src,
+      canvas: { ...def.canvas, ...(src.canvas || {}) },
+      webgl: { ...def.webgl, ...(src.webgl || {}) },
+      audio: { ...def.audio, ...(src.audio || {}) },
+      fonts: { ...def.fonts, ...(src.fonts || {}) },
+      browser: { ...def.browser, ...(src.browser || {}) },
+      screen: { ...def.screen, ...(src.screen || {}) },
+      hardware: { ...def.hardware, ...(src.hardware || {}) },
+      math: { ...def.math, ...(src.math || {}) },
+      scripts: { ...def.scripts, ...(src.scripts || {}) },
+    };
+  };
+
+  let draftFp = mergeFpDraft(inst.fingerprint);
   let draftStatusBanner = '';
   const presetIds = Object.keys(typeof ICONS === 'object' ? ICONS : {});
 
@@ -1043,8 +1493,104 @@ function openProfileModal(instanceId, activeTab) {
         '<div><label>Timezone Override (blank = auto)</label><input id="pmCustomTz" dir="ltr" placeholder="Auto from VPN IP" value="' + esc(draftProxy.customTimezone || '') + '" /></div>' +
         '<div><label>Locale Override (blank = auto)</label><input id="pmCustomLoc" dir="ltr" placeholder="Auto from VPN IP" value="' + esc(draftProxy.customLocale || '') + '" /></div>' +
       '</div>' +
+      '<div style="margin-top:8px;padding:9px 10px;border-radius:10px;border:1px solid var(--line);background:#12151c">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px">' +
+          '<div style="font-size:11.5px;font-weight:600;color:#d6deeb">Active Fingerprint ' + (draftFp.enabled ? '<span style="color:#3ecf8e">(Enabled)</span>' : '<span class="muted">(Default)</span>') + '</div>' +
+          '<div style="display:flex;gap:4px;flex-shrink:0">' +
+            '<button type="button" class="ghost" id="pmProxyFpLinux" style="padding:4px 8px;font-size:10.5px;border:1px solid var(--line);color:#8ee8bf" title="Match Linux network stack to avoid OS mismatch">Match Linux</button>' +
+            '<button type="button" class="ghost" id="pmProxyFpGen" style="padding:4px 8px;font-size:10.5px;border:1px solid var(--line)">Generate</button>' +
+            '<button type="button" class="ghost" id="pmProxyFpEdit" style="padding:4px 8px;font-size:10.5px;border:1px solid var(--line)">Customize</button>' +
+          '</div>' +
+        '</div>' +
+        '<div style="font-size:10.5px;line-height:1.45;color:var(--muted);display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;word-break:break-word">' +
+          '<div><b>Browser:</b> ' + esc((draftFp.browser && draftFp.browser.engine) || 'Chrome') + ' (' + esc((draftFp.browser && draftFp.browser.platform) || 'Win32') + ')</div>' +
+          '<div><b>Screen:</b> ' + esc((draftFp.screen && draftFp.screen.width) || 1920) + 'x' + esc((draftFp.screen && draftFp.screen.height) || 1080) + ' (' + esc((draftFp.screen && draftFp.screen.colorDepth) || 24) + '-bit)</div>' +
+          '<div><b>Canvas:</b> ' + esc((draftFp.canvas && draftFp.canvas.toDataURL) || '-') + ' [' + esc((draftFp.canvas && draftFp.canvas.getImageData) || '-') + ']</div>' +
+          '<div><b>Hardware:</b> ' + esc((draftFp.hardware && draftFp.hardware.hardwareConcurrency) || 12) + ' cores · ' + esc((draftFp.hardware && draftFp.hardware.deviceMemory) || '16') + ' GB</div>' +
+          '<div><b>Audio / Math:</b> ' + esc(String((draftFp.audio && draftFp.audio.startRendering) || '-').slice(0, 9)) + ' · ' + esc((draftFp.math && draftFp.math.seed) || '-') + '</div>' +
+          '<div><b>WebRTC / AdB:</b> ' + esc((draftFp.scripts && draftFp.scripts.webrtc) || 'masked') + ' / ' + esc((draftFp.scripts && draftFp.scripts.adblock) || 'disabled') + '</div>' +
+          '<div style="grid-column:1 / -1"><b>WebGL:</b> ' + esc((draftFp.webgl && draftFp.webgl.vendor) || '-') + ' · ' + esc((draftFp.webgl && draftFp.webgl.renderer) || '-') + ' (' + esc((draftFp.webgl && draftFp.webgl.extensions) || 40) + ' ext)</div>' +
+          '<div style="grid-column:1 / -1"><b>User-Agent:</b> ' + esc((draftFp.browser && draftFp.browser.headersUa) || '-') + '</div>' +
+        '</div>' +
+      '</div>' +
       '<button type="button" class="ghost" id="pmTestIp" style="width:100%;margin-top:10px;border:1px solid var(--line)">Connect, Sync IP Fingerprint &amp; Check Leak</button>' +
       '<p id="pmProxyStatus" class="muted" style="font-size:11.5px;margin:6px 0 0"></p>';
+
+    const fp = draftFp;
+    const fpHtml =
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#8ee8bf">' +
+        '<input id="pmFpEn" type="checkbox" style="width:auto;margin:0" ' + (fp.enabled ? 'checked' : '') + ' /> Enable Custom Fingerprint (isolated per profile)' +
+      '</label>' +
+      '<div style="display:flex;gap:6px;margin-bottom:8px">' +
+        '<select id="pmFpPreset" style="flex:1;margin:0">' +
+          '<option value=""' + (!fp.preset ? ' selected' : '') + '>Random Windows Chrome/Edge (156)</option>' +
+          '<option value="chrome-156-win"' + (fp.preset === 'chrome-156-win' ? ' selected' : '') + '>Chrome 156 (Windows 11 - Native Engine Match)</option>' +
+          '<option value="chrome-156-linux"' + (fp.preset === 'chrome-156-linux' ? ' selected' : '') + '>Chrome 156 (Linux x86_64 - Match VPN Stack)</option>' +
+          '<option value="chrome-156-mac"' + (fp.preset === 'chrome-156-mac' ? ' selected' : '') + '>Chrome 156 (macOS)</option>' +
+          '<option value="edge-156-win"' + (fp.preset === 'edge-156-win' ? ' selected' : '') + '>Edge 156 (Windows 11)</option>' +
+          '<option value="chrome-131-linux"' + (fp.preset === 'chrome-131-linux' ? ' selected' : '') + '>Chrome 131 (Linux x86_64 - Match VPN Stack)</option>' +
+          '<option value="chrome-132-linux"' + (fp.preset === 'chrome-132-linux' ? ' selected' : '') + '>Chrome 132 (Linux x86_64 - Match VPN Stack)</option>' +
+          '<option value="chrome-131-win"' + (fp.preset === 'chrome-131-win' ? ' selected' : '') + '>Chrome 131 (Windows 11)</option>' +
+          '<option value="chrome-132-win"' + (fp.preset === 'chrome-132-win' ? ' selected' : '') + '>Chrome 132 (Windows 11)</option>' +
+          '<option value="chrome-133-win"' + (fp.preset === 'chrome-133-win' ? ' selected' : '') + '>Chrome 133 (Windows 11)</option>' +
+          '<option value="edge-131-win"' + (fp.preset === 'edge-131-win' ? ' selected' : '') + '>Edge 131 (Windows 11)</option>' +
+          '<option value="chrome-131-mac"' + (fp.preset === 'chrome-131-mac' ? ' selected' : '') + '>Chrome 131 (macOS)</option>' +
+          '<option value="firefox-133-win"' + (fp.preset === 'firefox-133-win' ? ' selected' : '') + '>Firefox 133 (Windows 11)</option>' +
+        '</select>' +
+        '<button type="button" class="primary" id="pmFpGenBtn" style="width:auto;margin:0;padding:7px 12px;font-size:12px;white-space:nowrap">Generate Random</button>' +
+      '</div>' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:6px 0 3px">Canvas</div>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>toDataURL</label><input id="pmFpCanvasData" dir="ltr" value="' + esc(fp.canvas.toDataURL) + '" /></div>' +
+        '<div><label>getImageData</label><input id="pmFpCanvasImg" dir="ltr" value="' + esc(fp.canvas.getImageData) + '" /></div>' +
+      '</div>' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:8px 0 3px">WebGL</div>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>vendor</label><input id="pmFpGlVendor" dir="ltr" value="' + esc(fp.webgl.vendor) + '" /></div>' +
+        '<div><label>extensions</label><input id="pmFpGlExt" type="number" min="1" max="80" value="' + esc(fp.webgl.extensions) + '" /></div>' +
+      '</div>' +
+      '<label style="font-size:10.5px;color:var(--muted);margin-top:4px;display:block">renderer</label>' +
+      '<input id="pmFpGlRenderer" dir="ltr" style="font-size:11px;padding:6px 8px" value="' + esc(fp.webgl.renderer) + '" />' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:6px 0 3px">Audio &amp; Fonts</div>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>Audio startRendering</label><input id="pmFpAudio" dir="ltr" value="' + esc(fp.audio.startRendering) + '" /></div>' +
+        '<div><label>Fonts measureText</label><input id="pmFpFonts" dir="ltr" value="' + esc(fp.fonts.measureText) + '" /></div>' +
+      '</div>' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:8px 0 3px">Browser</div>' +
+      '<label style="font-size:10.5px;color:var(--muted);display:block">Headers User-Agent</label>' +
+      '<input id="pmFpHdrUa" dir="ltr" style="font-size:11px;padding:6px 8px" value="' + esc(fp.browser.headersUa) + '" />' +
+      '<label style="font-size:10.5px;color:var(--muted);display:block">JavaScript User-Agent</label>' +
+      '<input id="pmFpJsUa" dir="ltr" style="font-size:11px;padding:6px 8px" value="' + esc(fp.browser.jsUa) + '" />' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>Browser Engine</label><select id="pmFpEngine" style="margin:0;padding:6px 8px;font-size:11.5px"><option value="Firefox"' + (fp.browser.engine === 'Firefox' ? ' selected' : '') + '>Firefox</option><option value="Chrome"' + (fp.browser.engine === 'Chrome' ? ' selected' : '') + '>Chrome</option><option value="Edge"' + (fp.browser.engine === 'Edge' ? ' selected' : '') + '>Edge</option></select></div>' +
+        '<div><label>Platform</label><input id="pmFpPlatform" dir="ltr" value="' + esc(fp.browser.platform) + '" /></div>' +
+      '</div>' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:8px 0 3px">Screen &amp; Window</div>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>width</label><input id="pmFpScrW" type="number" value="' + esc(fp.screen.width) + '" /></div>' +
+        '<div><label>height</label><input id="pmFpScrH" type="number" value="' + esc(fp.screen.height) + '" /></div>' +
+        '<div><label>availWidth</label><input id="pmFpAvailW" type="number" value="' + esc(fp.screen.availWidth) + '" /></div>' +
+        '<div><label>availHeight</label><input id="pmFpAvailH" type="number" value="' + esc(fp.screen.availHeight) + '" /></div>' +
+        '<div><label>colorDepth</label><input id="pmFpColorD" type="number" value="' + esc(fp.screen.colorDepth) + '" /></div>' +
+        '<div><label>pixelDepth</label><input id="pmFpPixelD" type="number" value="' + esc(fp.screen.pixelDepth) + '" /></div>' +
+        '<div><label>top / left</label><div style="display:flex;gap:4px"><input id="pmFpTop" type="number" value="' + esc(fp.screen.top) + '" /><input id="pmFpLeft" type="number" value="' + esc(fp.screen.left) + '" /></div></div>' +
+        '<div><label>availTop / availLeft</label><div style="display:flex;gap:4px"><input id="pmFpAvailTop" type="number" value="' + esc(fp.screen.availTop) + '" /><input id="pmFpAvailLeft" type="number" value="' + esc(fp.screen.availLeft) + '" /></div></div>' +
+        '<div><label>window width</label><input id="pmFpWinW" type="number" value="' + esc(fp.screen.windowWidth) + '" /></div>' +
+        '<div><label>window height</label><input id="pmFpWinH" type="number" value="' + esc(fp.screen.windowHeight) + '" /></div>' +
+      '</div>' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:8px 0 3px">Hardware</div>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>hardwareConcurrency</label><input id="pmFpCores" type="number" min="1" max="64" value="' + esc(fp.hardware.hardwareConcurrency) + '" /></div>' +
+        '<div><label>deviceMemory</label><input id="pmFpMem" dir="ltr" value="' + esc(fp.hardware.deviceMemory) + '" /></div>' +
+        '<div><label>maxTouchPoints</label><input id="pmFpTouch" type="number" min="0" max="20" value="' + esc(fp.hardware.maxTouchPoints) + '" /></div>' +
+        '<div><label>architecture</label><input id="pmFpArch" dir="ltr" value="' + esc(fp.hardware.architecture) + '" /></div>' +
+      '</div>' +
+      '<div style="font-size:11px;font-weight:600;color:#a8d5ff;margin:8px 0 3px">Math &amp; Scripts</div>' +
+      '<div class="wnet-gas-grid">' +
+        '<div><label>Math</label><input id="pmFpMath" dir="ltr" value="' + esc(fp.math.seed) + '" /></div>' +
+        '<div><label>WebRTC</label><select id="pmFpWebrtc" style="margin:0;padding:6px 8px;font-size:11.5px"><option value="enabled"' + (fp.scripts.webrtc === 'enabled' ? ' selected' : '') + '>Enabled</option><option value="masked"' + (fp.scripts.webrtc === 'masked' ? ' selected' : '') + '>Masked (No Leak)</option><option value="disabled"' + (fp.scripts.webrtc === 'disabled' ? ' selected' : '') + '>Disabled</option></select></div>' +
+        '<div><label>AdBlock</label><select id="pmFpAdblock" style="margin:0;padding:6px 8px;font-size:11.5px"><option value="disabled"' + (fp.scripts.adblock === 'disabled' ? ' selected' : '') + '>Disabled</option><option value="enabled"' + (fp.scripts.adblock === 'enabled' ? ' selected' : '') + '>Enabled</option></select></div>' +
+      '</div>';
 
     openModal(
       '<div class="profile-modal">' +
@@ -1052,8 +1598,9 @@ function openProfileModal(instanceId, activeTab) {
         '<div class="profile-tabs">' +
           '<button type="button" id="pmTabGen" class="' + (tab === 'general' ? 'active' : '') + '">Icon &amp; Name</button>' +
           '<button type="button" id="pmTabProxy" class="' + (tab === 'proxy' ? 'active' : '') + '">Windscribe / Proxy</button>' +
+          '<button type="button" id="pmTabFp" class="' + (tab === 'fingerprint' ? 'active' : '') + '">Fingerprint</button>' +
         '</div>' +
-        (tab === 'general' ? generalHtml : proxyHtml) +
+        (tab === 'general' ? generalHtml : (tab === 'proxy' ? proxyHtml : fpHtml)) +
         (draftStatusBanner ? '<p style="color:#3ecf8e;font-size:12px;margin:6px 0 0">' + esc(draftStatusBanner) + '</p>' : '') +
         '<p id="pmErr" class="error"></p>' +
         '<button class="primary" id="pmSave">Save Changes</button>' +
@@ -1115,10 +1662,65 @@ function openProfileModal(instanceId, activeTab) {
           draftProxy.password = $('pmProxyPass') ? $('pmProxyPass').value : '';
         }
       }
+      if ($('pmFpEn')) {
+        draftFp = {
+          enabled: $('pmFpEn').checked,
+          preset: $('pmFpPreset') ? $('pmFpPreset').value : draftFp.preset,
+          canvas: {
+            toDataURL: $('pmFpCanvasData') ? $('pmFpCanvasData').value.trim() : draftFp.canvas.toDataURL,
+            getImageData: $('pmFpCanvasImg') ? $('pmFpCanvasImg').value.trim() : draftFp.canvas.getImageData,
+          },
+          webgl: {
+            vendor: $('pmFpGlVendor') ? $('pmFpGlVendor').value.trim() : draftFp.webgl.vendor,
+            renderer: $('pmFpGlRenderer') ? $('pmFpGlRenderer').value.trim() : draftFp.webgl.renderer,
+            extensions: Number($('pmFpGlExt') ? $('pmFpGlExt').value : draftFp.webgl.extensions) || 31,
+          },
+          audio: {
+            startRendering: $('pmFpAudio') ? $('pmFpAudio').value.trim() : draftFp.audio.startRendering,
+          },
+          fonts: {
+            measureText: $('pmFpFonts') ? $('pmFpFonts').value.trim() : draftFp.fonts.measureText,
+          },
+          browser: {
+            headersUa: $('pmFpHdrUa') ? $('pmFpHdrUa').value.trim() : draftFp.browser.headersUa,
+            jsUa: $('pmFpJsUa') ? $('pmFpJsUa').value.trim() : draftFp.browser.jsUa,
+            engine: $('pmFpEngine') ? $('pmFpEngine').value : draftFp.browser.engine,
+            platform: $('pmFpPlatform') ? $('pmFpPlatform').value.trim() : draftFp.browser.platform,
+          },
+          screen: {
+            width: Number($('pmFpScrW') ? $('pmFpScrW').value : draftFp.screen.width) || 1920,
+            height: Number($('pmFpScrH') ? $('pmFpScrH').value : draftFp.screen.height) || 1080,
+            availWidth: Number($('pmFpAvailW') ? $('pmFpAvailW').value : draftFp.screen.availWidth) || 1920,
+            availHeight: Number($('pmFpAvailH') ? $('pmFpAvailH').value : draftFp.screen.availHeight) || 1032,
+            colorDepth: Number($('pmFpColorD') ? $('pmFpColorD').value : draftFp.screen.colorDepth) || 24,
+            pixelDepth: Number($('pmFpPixelD') ? $('pmFpPixelD').value : draftFp.screen.pixelDepth) || 24,
+            top: Number($('pmFpTop') ? $('pmFpTop').value : 0) || 0,
+            left: Number($('pmFpLeft') ? $('pmFpLeft').value : 0) || 0,
+            availTop: Number($('pmFpAvailTop') ? $('pmFpAvailTop').value : 0) || 0,
+            availLeft: Number($('pmFpAvailLeft') ? $('pmFpAvailLeft').value : 0) || 0,
+            windowWidth: Number($('pmFpWinW') ? $('pmFpWinW').value : draftFp.screen.windowWidth) || 1879,
+            windowHeight: Number($('pmFpWinH') ? $('pmFpWinH').value : draftFp.screen.windowHeight) || 1032,
+          },
+          hardware: {
+            hardwareConcurrency: Number($('pmFpCores') ? $('pmFpCores').value : draftFp.hardware.hardwareConcurrency) || 6,
+            deviceMemory: $('pmFpMem') ? $('pmFpMem').value.trim() : draftFp.hardware.deviceMemory,
+            maxTouchPoints: Number($('pmFpTouch') ? $('pmFpTouch').value : 0) || 0,
+            architecture: $('pmFpArch') ? $('pmFpArch').value.trim() : draftFp.hardware.architecture,
+          },
+          math: {
+            seed: $('pmFpMath') ? $('pmFpMath').value.trim() : draftFp.math.seed,
+          },
+          scripts: {
+            webrtc: $('pmFpWebrtc') ? $('pmFpWebrtc').value : draftFp.scripts.webrtc,
+            adblock: $('pmFpAdblock') ? $('pmFpAdblock').value : draftFp.scripts.adblock,
+          },
+        };
+      }
     };
 
     $('pmTabGen').onclick = () => { syncDraftFromDom(); tab = 'general'; renderBody(); };
     $('pmTabProxy').onclick = () => { syncDraftFromDom(); tab = 'proxy'; renderBody(); };
+    $('pmTabFp').onclick = () => { syncDraftFromDom(); tab = 'fingerprint'; renderBody(); };
     $('pmCancel').onclick = closeModal;
 
     if (tab === 'general') {
@@ -1150,7 +1752,32 @@ function openProfileModal(instanceId, activeTab) {
           renderBody();
         };
       });
-    } else {
+    } else if (tab === 'proxy') {
+      if ($('pmProxyFpLinux')) {
+        $('pmProxyFpLinux').onclick = async () => {
+          syncDraftFromDom();
+          const gen = await window.api.generateFingerprint('chrome-156-linux');
+          if (gen) {
+            draftFp = mergeFpDraft(gen);
+            draftStatusBanner = 'Linux fingerprint generated (' + draftFp.browser.platform + ' · Canvas ' + draftFp.canvas.toDataURL + '). Click Save Changes.';
+            renderBody();
+          }
+        };
+      }
+      if ($('pmProxyFpGen')) {
+        $('pmProxyFpGen').onclick = async () => {
+          syncDraftFromDom();
+          const gen = await window.api.generateFingerprint();
+          if (gen) {
+            draftFp = mergeFpDraft(gen);
+            draftStatusBanner = 'Generated new random fingerprint (' + draftFp.browser.engine + ' · Canvas ' + draftFp.canvas.toDataURL + '). Click Save Changes.';
+            renderBody();
+          }
+        };
+      }
+      if ($('pmProxyFpEdit')) {
+        $('pmProxyFpEdit').onclick = () => { syncDraftFromDom(); tab = 'fingerprint'; renderBody(); };
+      }
       $('pmProxyProto').onchange = () => {
         syncDraftFromDom();
         draftProxy.protocol = $('pmProxyProto').value;
@@ -1216,6 +1843,30 @@ function openProfileModal(instanceId, activeTab) {
           $('pmProxyStatus').textContent = 'Test failed: ' + (res.error || 'Check config/credentials');
         }
       };
+    } else if (tab === 'fingerprint') {
+      if ($('pmFpGenBtn')) {
+        $('pmFpGenBtn').onclick = async () => {
+          syncDraftFromDom();
+          const preset = $('pmFpPreset') ? $('pmFpPreset').value : '';
+          const gen = await window.api.generateFingerprint(preset || undefined);
+          if (gen) {
+            draftFp = mergeFpDraft(gen);
+            draftStatusBanner = 'Random fingerprint generated (' + draftFp.browser.engine + ' · ' + draftFp.screen.width + 'x' + draftFp.screen.height + ').';
+            renderBody();
+          }
+        };
+      }
+      if ($('pmFpPreset')) {
+        $('pmFpPreset').onchange = async () => {
+          const preset = $('pmFpPreset').value;
+          if (!preset) return;
+          const gen = await window.api.generateFingerprint(preset);
+          if (gen) {
+            draftFp = mergeFpDraft(gen);
+            renderBody();
+          }
+        };
+      }
     }
 
     $('pmSave').onclick = async () => {
@@ -1232,6 +1883,7 @@ function openProfileModal(instanceId, activeTab) {
         color: draftColor,
         customIcon: draftIcon,
         proxy: draftProxy,
+        fingerprint: draftFp,
       });
       if (!res.ok) { $('pmErr').textContent = res.error || 'Failed to save profile'; return; }
       closeModal();
@@ -1283,10 +1935,14 @@ function currentPage() {
   const l = liveNav[inst.instanceId + '::' + tab.id];
   return { url: (l && l.url) || tab.url, title: (l && l.title) || tab.title };
 }
+function activeBookmarks() {
+  const inst = activeInstance();
+  return (inst && Array.isArray(inst.bookmarks)) ? inst.bookmarks : [];
+}
 function updateStar() {
   const btn = $('btnBookmark'); if (!btn) return;
   const pg = currentPage();
-  const marked = !!(pg && (ui.bookmarks || []).some((b) => b.url === pg.url));
+  const marked = !!(pg && activeBookmarks().some((b) => b.url === pg.url));
   btn.innerHTML = marked ? '&#9733;' : '&#9734;';
   btn.classList.toggle('starred', marked);
   btn.title = marked ? 'Remove bookmark (Ctrl+D)' : 'Add bookmark (Ctrl+D)';
@@ -1306,7 +1962,7 @@ function renderBookmarksBar() {
   bar.classList.toggle('hidden', !show);
   if (!show) return;
   bar.innerHTML = '';
-  const list = ui.bookmarks || [];
+  const list = activeBookmarks();
   if (!list.length) {
     const h = document.createElement('span'); h.className = 'bm-hint';
     h.textContent = 'Click ☆ next to the address bar to bookmark a page (Ctrl+D)';

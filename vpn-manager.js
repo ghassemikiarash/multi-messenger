@@ -104,20 +104,37 @@ async function waitForPort(port, maxMs = 4000) {
 }
 
 function buildWireproxyIni(wg, localPort) {
+  // Filter to IPv4 addresses/routes so wireproxy gVisor never stalls on unrouted IPv6
+  const rawAddrs = String(wg.address || '10.0.0.2/32').split(',').map((s) => s.trim()).filter(Boolean);
+  const v4Addrs = rawAddrs.filter((a) => !a.includes(':'));
+  const addrLine = v4Addrs.length ? v4Addrs.join(', ') : '10.0.0.2/32';
+
+  const rawAllowed = String(wg.allowedIps || '0.0.0.0/0').split(',').map((s) => s.trim()).filter(Boolean);
+  const v4Allowed = rawAllowed.filter((a) => !a.includes(':'));
+  const allowedLine = v4Allowed.length ? v4Allowed.join(', ') : '0.0.0.0/0';
+
+  // Windscribe internal DNS (10.255.255.3) often times out in user-space wireproxy; use 1.1.1.1
+  const rawDns = String(wg.dns || '').split(',').map((s) => s.trim()).filter((d) => d && !d.includes(':') && !/^10\./.test(d));
+  const dnsLine = rawDns.length ? rawDns[0] : '1.1.1.1';
+
+  const mtuVal = wg.mtu && Number(wg.mtu) > 0 ? Number(wg.mtu) : 1360;
+
   const lines = [
     '[Interface]',
     'PrivateKey = ' + String(wg.privateKey || '').trim(),
-    'Address = ' + String(wg.address || '10.0.0.2/32').trim(),
+    'Address = ' + addrLine,
+    'DNS = ' + dnsLine,
+    'MTU = ' + mtuVal,
+    '',
+    '[Peer]',
+    'PublicKey = ' + String(wg.publicKey || '').trim(),
   ];
-  if (wg.dns && String(wg.dns).trim()) lines.push('DNS = ' + String(wg.dns).trim());
-  if (wg.mtu && Number(wg.mtu) > 0) lines.push('MTU = ' + Number(wg.mtu));
-  lines.push('', '[Peer]', 'PublicKey = ' + String(wg.publicKey || '').trim());
   if (wg.presharedKey && String(wg.presharedKey).trim()) {
     lines.push('PresharedKey = ' + String(wg.presharedKey).trim());
   }
   lines.push(
     'Endpoint = ' + String(wg.endpoint || '').trim(),
-    'AllowedIPs = ' + (wg.allowedIps && String(wg.allowedIps).trim() ? String(wg.allowedIps).trim() : '0.0.0.0/0'),
+    'AllowedIPs = ' + allowedLine,
     'PersistentKeepalive = 25',
     '',
     '[Socks5]',

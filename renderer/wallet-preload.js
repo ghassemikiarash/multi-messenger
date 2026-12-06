@@ -3,8 +3,24 @@ const { contextBridge, ipcRenderer, webFrame } = require('electron');
 const instArg = process.argv.find((a) => a.startsWith('--mm-instance-id='));
 const instanceId = instArg ? instArg.slice('--mm-instance-id='.length) : null;
 
-// Bridge (isolated world -> page world). instanceId and origin are added HERE,
-// so the page can never spoof which profile's wallet it talks to.
+// Inject per-profile fingerprint spoof synchronously before any page script runs
+if (instanceId) {
+  try {
+    const fpScript = ipcRenderer.sendSync('get-profile-fingerprint-script', instanceId);
+    if (fpScript && typeof fpScript === 'string') {
+      webFrame.executeJavaScript(fpScript);
+    }
+  } catch {}
+}
+
+// Bridge (isolated world -> page world). Only expose wallet in the top-level frame;
+// subframes (e.g. CAPTCHA iframes) still get the fingerprint spoof above for consistency.
+const isMainFrame = (typeof process !== 'undefined' && typeof process.isMainFrame === 'boolean')
+  ? process.isMainFrame
+  : (window === window.top);
+if (!isMainFrame) {
+  // Do not expose wallet bridge or window.ethereum in subframes
+} else {
 contextBridge.exposeInMainWorld('__mmWalletBridge', {
   request: (method, params) => ipcRenderer.invoke('wallet-request', { instanceId, origin: location.origin, method, params }),
   onEvent: (cb) => { ipcRenderer.on('wallet-event', (_e, { event, data }) => { try { cb(event, data); } catch {} }); },
@@ -81,5 +97,122 @@ function mainWorldProvider() {
 }
 
 try {
-  webFrame.executeJavaScript('(' + mainWorldProvider.toString() + ')();');
+  if (isMainFrame) webFrame.executeJavaScript('(' + mainWorldProvider.toString() + ')();');
 } catch { /* injection failed; page simply won't see the wallet */ }
+
+// Per-profile password autofill & capture (runs in isolated world, main frame only)
+if (isMainFrame && (location.protocol === 'https:' || location.protocol === 'http:')) {
+  let cachedCreds = null;
+  let lastTypedUsername = '';
+
+  const isVisible = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    const t = (el.type || 'text').toLowerCase();
+    if (t === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  const findUsernameInput = (pwInput) => {
+    const scope = (pwInput && pwInput.form) || document;
+    const all = Array.from(scope.querySelectorAll('input')).filter(isVisible);
+    const pwIdx = pwInput ? all.indexOf(pwInput) : all.length;
+    const candidates = all.slice(0, pwIdx >= 0 ? pwIdx : all.length).filter((el) => {
+      const t = (el.type || 'text').toLowerCase();
+      return t === 'email' || t === 'text' || t === 'tel';
+    });
+    const best = candidates.slice().reverse().find((el) => {
+      const hint = ((el.autocomplete || '') + ' ' + (el.name || '') + ' ' + (el.id || '')).toLowerCase();
+      return /user|email|login|account|phone|handle/.test(hint);
+    });
+    return best || candidates[candidates.length - 1] || null;
+  };
+
+  const setNativeValue = (el, val) => {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+      if (desc && desc.set) desc.set.call(el, val);
+      else el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch {}
+  };
+
+  const tryAutofill = async () => {
+    try {
+      const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
+      const userCandidates = Array.from(document.querySelectorAll('input[autocomplete="username"], input[type="email"]')).filter(isVisible);
+      if (!pwInputs.length && !userCandidates.length) return;
+      if (cachedCreds === null) {
+        cachedCreds = await ipcRenderer.invoke('pw-get-for-origin');
+      }
+      if (!Array.isArray(cachedCreds) || !cachedCreds.length) return;
+      const cred = cachedCreds[0];
+      if (pwInputs.length) {
+        const pwEl = pwInputs[0];
+        const uEl = findUsernameInput(pwEl);
+        if (uEl && !uEl.value && !uEl.dataset.mmAutofilled && cred.username) {
+          uEl.dataset.mmAutofilled = '1';
+          setNativeValue(uEl, cred.username);
+        }
+        if (!pwEl.value && !pwEl.dataset.mmAutofilled && cred.password) {
+          pwEl.dataset.mmAutofilled = '1';
+          setNativeValue(pwEl, cred.password);
+        }
+      } else if (userCandidates.length) {
+        const uEl = userCandidates[0];
+        if (uEl && !uEl.value && !uEl.dataset.mmAutofilled && cred.username) {
+          uEl.dataset.mmAutofilled = '1';
+          setNativeValue(uEl, cred.username);
+        }
+      }
+    } catch {}
+  };
+
+  const captureCredentials = () => {
+    try {
+      const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter((el) => el.value && el.value.length > 0);
+      if (!pwInputs.length) return;
+      const pwEl = pwInputs[0];
+      const uEl = findUsernameInput(pwEl);
+      const username = (uEl && uEl.value ? uEl.value.trim() : '') || lastTypedUsername;
+      const password = pwEl.value;
+      if (!password) return;
+      cachedCreds = null;
+      ipcRenderer.send('pw-capture', { username, password });
+    } catch {}
+  };
+
+  window.addEventListener('DOMContentLoaded', () => {
+    tryAutofill();
+    let timer = null;
+    const obs = new MutationObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(tryAutofill, 250);
+    });
+    if (document.documentElement) obs.observe(document.documentElement, { childList: true, subtree: true });
+  });
+
+  document.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el || el.tagName !== 'INPUT') return;
+    const t = (el.type || 'text').toLowerCase();
+    if ((t === 'email' || t === 'text' || t === 'tel') && el.value && el.value.trim().length > 0) {
+      const hint = ((el.autocomplete || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')).toLowerCase();
+      if (t === 'email' || /user|email|login|account|phone|name|handle/.test(hint)) {
+        lastTypedUsername = el.value.trim();
+      }
+    }
+  }, true);
+
+  document.addEventListener('submit', captureCredentials, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') captureCredentials();
+  }, true);
+  document.addEventListener('click', (e) => {
+    if (e.target && e.target.closest && e.target.closest('button, [role="button"], input[type="submit"]')) {
+      setTimeout(captureCredentials, 10);
+    }
+  }, true);
+}
+}

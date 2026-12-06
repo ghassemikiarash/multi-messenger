@@ -1,6 +1,6 @@
 {
   "name": "multi-messenger",
-  "version": "2.1.5",
+  "version": "2.2.35",
   "description": "All-in-one desktop messenger — free, open source",
   "main": "main.js",
   "author": "Kiarash Ghassemi",
@@ -14,19 +14,23 @@
     "ethers": "^6.17.0"
   },
   "devDependencies": {
-    "electron": "^31.0.0",
-    "electron-builder": "^24.13.3"
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
   },
   "build": {
     "appId": "com.yourname.multimessenger",
     "productName": "Multi Messenger",
-    "directories": { "output": "dist" },
+    "directories": {
+      "output": "dist"
+    },
     "files": [
       "main.js",
       "preload.js",
       "native-menus.js",
       "wallet.js",
       "vpn-manager.js",
+      "fingerprint-manager.js",
+      "password-manager.js",
       "catalog.json",
       "renderer/**/*",
       "icons/**/*"
@@ -36,7 +40,10 @@
       "icon": "icons/icon.png"
     },
     "extraResources": [
-      { "from": "bin", "to": "bin" }
+      {
+        "from": "bin",
+        "to": "bin"
+      }
     ]
   }
 }

@@ -4,15 +4,45 @@ const { safeStorage } = require('electron');
 const { ethers } = require('ethers');
 
 const BUILTIN_NETWORKS = [
+  // Mainnets
   { chainId: 1, name: 'Ethereum', rpc: 'https://eth.llamarpc.com', symbol: 'ETH', testnet: false, explorer: 'https://etherscan.io' },
   { chainId: 56, name: 'BNB Smart Chain', rpc: 'https://bsc-dataseed.binance.org', symbol: 'BNB', testnet: false, explorer: 'https://bscscan.com' },
-  { chainId: 137, name: 'Polygon', rpc: 'https://polygon-rpc.com', symbol: 'MATIC', testnet: false, explorer: 'https://polygonscan.com' },
+  { chainId: 137, name: 'Polygon', rpc: 'https://polygon-rpc.com', symbol: 'POL', testnet: false, explorer: 'https://polygonscan.com' },
   { chainId: 42161, name: 'Arbitrum One', rpc: 'https://arb1.arbitrum.io/rpc', symbol: 'ETH', testnet: false, explorer: 'https://arbiscan.io' },
   { chainId: 10, name: 'Optimism', rpc: 'https://mainnet.optimism.io', symbol: 'ETH', testnet: false, explorer: 'https://optimistic.etherscan.io' },
   { chainId: 8453, name: 'Base', rpc: 'https://mainnet.base.org', symbol: 'ETH', testnet: false, explorer: 'https://basescan.org' },
-  { chainId: 11155111, name: 'Sepolia (Testnet)', rpc: 'https://rpc.sepolia.org', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.etherscan.io' },
+  { chainId: 43114, name: 'Avalanche C-Chain', rpc: 'https://api.avax.network/ext/bc/C/rpc', symbol: 'AVAX', testnet: false, explorer: 'https://snowtrace.io' },
+  { chainId: 59144, name: 'Linea', rpc: 'https://rpc.linea.build', symbol: 'ETH', testnet: false, explorer: 'https://lineascan.build' },
+  { chainId: 534352, name: 'Scroll', rpc: 'https://rpc.scroll.io', symbol: 'ETH', testnet: false, explorer: 'https://scrollscan.com' },
+  { chainId: 324, name: 'zkSync Era', rpc: 'https://mainnet.era.zksync.io', symbol: 'ETH', testnet: false, explorer: 'https://explorer.zksync.io' },
+  { chainId: 81457, name: 'Blast', rpc: 'https://rpc.blast.io', symbol: 'ETH', testnet: false, explorer: 'https://blastscan.io' },
+  { chainId: 5000, name: 'Mantle', rpc: 'https://rpc.mantle.xyz', symbol: 'MNT', testnet: false, explorer: 'https://mantlescan.xyz' },
+  { chainId: 146, name: 'Sonic', rpc: 'https://rpc.soniclabs.com', symbol: 'S', testnet: false, explorer: 'https://sonicscan.org' },
+  { chainId: 250, name: 'Fantom Opera', rpc: 'https://rpcapi.fantom.network', symbol: 'FTM', testnet: false, explorer: 'https://ftmscan.com' },
+  { chainId: 100, name: 'Gnosis', rpc: 'https://rpc.gnosischain.com', symbol: 'xDAI', testnet: false, explorer: 'https://gnosisscan.io' },
+  { chainId: 80094, name: 'Berachain', rpc: 'https://rpc.berachain.com', symbol: 'BERA', testnet: false, explorer: 'https://berascan.com' },
+  { chainId: 57073, name: 'Ink', rpc: 'https://rpc-gel.inkonchain.com', symbol: 'ETH', testnet: false, explorer: 'https://explorer.inkonchain.com' },
+  { chainId: 2741, name: 'Abstract', rpc: 'https://api.mainnet.abs.xyz', symbol: 'ETH', testnet: false, explorer: 'https://abscan.org' },
+  { chainId: 143, name: 'Monad', rpc: 'https://rpc.monad.xyz', symbol: 'MON', testnet: false, explorer: 'https://monadvision.com' },
+  { chainId: 130, name: 'Unichain', rpc: 'https://mainnet.unichain.org', symbol: 'ETH', testnet: false, explorer: 'https://uniscan.xyz' },
+  // Testnets
+  { chainId: 11155111, name: 'Sepolia (Testnet)', rpc: 'https://ethereum-sepolia-rpc.publicnode.com', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.etherscan.io' },
+  { chainId: 17000, name: 'Holesky (Testnet)', rpc: 'https://ethereum-holesky-rpc.publicnode.com', symbol: 'ETH', testnet: true, explorer: 'https://holesky.etherscan.io' },
+  { chainId: 560048, name: 'Hoodi (Testnet)', rpc: 'https://ethereum-hoodi-rpc.publicnode.com', symbol: 'ETH', testnet: true, explorer: 'https://hoodi.etherscan.io' },
   { chainId: 97, name: 'BSC Testnet (Testnet)', rpc: 'https://data-seed-prebsc-1-s1.binance.org:8545', symbol: 'tBNB', testnet: true, explorer: 'https://testnet.bscscan.com' },
-  { chainId: 80002, name: 'Polygon Amoy (Testnet)', rpc: 'https://rpc-amoy.polygon.technology', symbol: 'MATIC', testnet: true, explorer: 'https://amoy.polygonscan.com' },
+  { chainId: 80002, name: 'Polygon Amoy (Testnet)', rpc: 'https://rpc-amoy.polygon.technology', symbol: 'POL', testnet: true, explorer: 'https://amoy.polygonscan.com' },
+  { chainId: 421614, name: 'Arbitrum Sepolia (Testnet)', rpc: 'https://sepolia-rollup.arbitrum.io/rpc', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.arbiscan.io' },
+  { chainId: 11155420, name: 'Optimism Sepolia (Testnet)', rpc: 'https://sepolia.optimism.io', symbol: 'ETH', testnet: true, explorer: 'https://sepolia-optimism.etherscan.io' },
+  { chainId: 84532, name: 'Base Sepolia (Testnet)', rpc: 'https://sepolia.base.org', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.basescan.org' },
+  { chainId: 43113, name: 'Avalanche Fuji (Testnet)', rpc: 'https://api.avax-test.network/ext/bc/C/rpc', symbol: 'AVAX', testnet: true, explorer: 'https://testnet.snowtrace.io' },
+  { chainId: 59141, name: 'Linea Sepolia (Testnet)', rpc: 'https://rpc.sepolia.linea.build', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.lineascan.build' },
+  { chainId: 534351, name: 'Scroll Sepolia (Testnet)', rpc: 'https://sepolia-rpc.scroll.io', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.scrollscan.com' },
+  { chainId: 300, name: 'zkSync Sepolia (Testnet)', rpc: 'https://sepolia.era.zksync.dev', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.explorer.zksync.io' },
+  { chainId: 763373, name: 'Ink Sepolia (Testnet)', rpc: 'https://rpc-gel-sepolia.inkonchain.com', symbol: 'ETH', testnet: true, explorer: 'https://explorer-sepolia.inkonchain.com' },
+  { chainId: 10143, name: 'Monad Testnet (Testnet)', rpc: 'https://testnet-rpc.monad.xyz', symbol: 'MON', testnet: true, explorer: 'https://testnet.monadvision.com' },
+  { chainId: 11124, name: 'Abstract Testnet (Testnet)', rpc: 'https://api.testnet.abs.xyz', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.abscan.org' },
+  { chainId: 1301, name: 'Unichain Sepolia (Testnet)', rpc: 'https://sepolia.unichain.org', symbol: 'ETH', testnet: true, explorer: 'https://sepolia.uniscan.xyz' },
+  { chainId: 6342, name: 'MegaETH Testnet (Testnet)', rpc: 'https://carrot.megaeth.com/rpc', symbol: 'ETH', testnet: true, explorer: 'https://www.megaexplorer.xyz' },
 ];
 
 function providerError(code, message) {
@@ -24,7 +54,16 @@ function providerError(code, message) {
 function isSafeRpcUrl(url) {
   try {
     const u = new URL(String(url || ''));
-    return u.protocol === 'https:' || u.protocol === 'http:';
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeHttpOrigin(origin) {
+  try {
+    const u = new URL(String(origin || ''));
+    return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname;
   } catch {
     return false;
   }
@@ -110,6 +149,51 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     return { ok: true };
   }
 
+  function updateNetwork(oldChainId, input) {
+    const prevId = Number(oldChainId);
+    const newChainId = Number(input && input.chainId);
+    const name = String((input && input.name) || '').trim().slice(0, 60);
+    const rpc = String((input && input.rpc) || '').trim();
+    const symbol = String((input && input.symbol) || 'ETH').trim().slice(0, 12) || 'ETH';
+    const explorerRaw = String((input && input.explorer) || '').trim();
+    if (explorerRaw && !isSafeRpcUrl(explorerRaw)) return { ok: false, error: 'Invalid Explorer URL' };
+    const explorer = explorerRaw ? explorerRaw : '';
+    const testnet = !!(input && input.testnet);
+    if (!Number.isInteger(newChainId) || newChainId <= 0) return { ok: false, error: 'Invalid Chain ID' };
+    if (!name) return { ok: false, error: 'Network name is required' };
+    if (!isSafeRpcUrl(rpc)) return { ok: false, error: 'Valid HTTP/HTTPS RPC URL is required' };
+    if (prevId !== newChainId && getNetwork(newChainId)) {
+      return { ok: false, error: 'Another network already uses Chain ID ' + newChainId };
+    }
+    if (Number.isInteger(prevId) && prevId > 0 && prevId !== newChainId) {
+      settings.networks = settings.networks.filter((n) => n.chainId !== prevId);
+      if (BUILTIN_NETWORKS.some((n) => n.chainId === prevId) && !settings.hiddenNetworks.includes(prevId)) {
+        settings.hiddenNetworks.push(prevId);
+      }
+      if (settings.autoSign[prevId] !== undefined) {
+        settings.autoSign[newChainId] = settings.autoSign[prevId];
+        delete settings.autoSign[prevId];
+      }
+      if (settings.gasByChain[prevId] !== undefined) {
+        settings.gasByChain[newChainId] = settings.gasByChain[prevId];
+        delete settings.gasByChain[prevId];
+      }
+      delete providersCache[prevId];
+      if (settings.chainId === prevId) {
+        settings.chainId = newChainId;
+        broadcastToPages('chainChanged', '0x' + newChainId.toString(16));
+      }
+    }
+    settings.hiddenNetworks = settings.hiddenNetworks.filter((id) => id !== newChainId);
+    const netObj = { chainId: newChainId, name, rpc, symbol, testnet, explorer };
+    const idx = settings.networks.findIndex((n) => n.chainId === newChainId);
+    if (idx >= 0) settings.networks[idx] = netObj;
+    else settings.networks.push(netObj);
+    delete providersCache[newChainId];
+    saveSettings();
+    return { ok: true };
+  }
+
   function removeNetwork(chainId) {
     const cid = Number(chainId);
     const currentList = allNetworks();
@@ -179,11 +263,6 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     settings.approvedOrigins = [];
     saveSettings();
     broadcastToPages('accountsChanged', []);
-  }
-
-  function revealPrivateKey() {
-    if (!fs.existsSync(keyPath) || !safeStorage.isEncryptionAvailable()) return null;
-    try { return safeStorage.decryptString(fs.readFileSync(keyPath)); } catch { return null; }
   }
 
   function openConfirm(payload) {
@@ -263,11 +342,18 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
 
   async function handleRequestInner({ origin, method, params }) {
     params = params || [];
+    const requireApprovedOrigin = () => {
+      if (!isSafeHttpOrigin(origin)) throw providerError(4100, 'Untrusted origin');
+      if (!settings.approvedOrigins.includes(origin)) {
+        throw providerError(4100, 'Site is not connected — call eth_requestAccounts first');
+      }
+    };
     switch (method) {
       case 'eth_chainId': return '0x' + settings.chainId.toString(16);
       case 'net_version': return String(settings.chainId);
-      case 'eth_accounts': return signer && settings.approvedOrigins.includes(origin) ? [signer.address] : [];
+      case 'eth_accounts': return signer && isSafeHttpOrigin(origin) && settings.approvedOrigins.includes(origin) ? [signer.address] : [];
       case 'eth_requestAccounts': {
+        if (!isSafeHttpOrigin(origin)) throw providerError(4100, 'Untrusted origin');
         if (!signer) throw providerError(4100, 'No wallet connected — import a private key in wallet settings');
         if (!settings.approvedOrigins.includes(origin)) {
           const ok = await openConfirm({ kind: 'connect', origin });
@@ -279,31 +365,46 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
         return [signer.address];
       }
       case 'wallet_switchEthereumChain': {
+        if (!isSafeHttpOrigin(origin)) throw providerError(4100, 'Untrusted origin');
         const chainId = parseInt(params[0] && params[0].chainId, 16);
-        if (!Number.isFinite(chainId) || !getNetwork(chainId)) throw providerError(4902, 'This network has not been added yet');
+        const net = getNetwork(chainId);
+        if (!Number.isFinite(chainId) || !net) throw providerError(4902, 'This network has not been added yet');
+        if (!settings.approvedOrigins.includes(origin)) {
+          const ok = await openConfirm({ kind: 'switch-chain', origin, chainId, netName: net.name });
+          if (!ok) throw failLog(providerError(4001, 'User rejected network switch'), { kind: 'switch-chain', origin });
+        }
         settings.chainId = chainId;
         saveSettings();
         broadcastToPages('chainChanged', '0x' + chainId.toString(16));
-        logActivity({ kind: 'switch-chain', status: 'ok', origin, netName: (getNetwork(chainId) || {}).name || String(chainId) });
+        logActivity({ kind: 'switch-chain', status: 'ok', origin, netName: net.name || String(chainId) });
         return null;
       }
       case 'wallet_addEthereumChain': {
+        if (!isSafeHttpOrigin(origin)) throw providerError(4100, 'Untrusted origin');
         const p = params[0] || {};
         const chainId = parseInt(p.chainId, 16);
-        if (!Number.isFinite(chainId)) throw providerError(-32602, 'Invalid chainId');
+        if (!Number.isFinite(chainId) || chainId <= 0) throw providerError(-32602, 'Invalid chainId');
         if (!getNetwork(chainId)) {
           const rpc = (p.rpcUrls || []).find((u) => isSafeRpcUrl(u));
           if (!rpc) throw providerError(-32602, 'No valid HTTP/HTTPS RPC URL provided');
           const explorer = (p.blockExplorerUrls || []).find((u) => isSafeRpcUrl(u)) || '';
+          const name = String(p.chainName || ('Chain ' + chainId)).slice(0, 60);
+          const symbol = String((p.nativeCurrency && p.nativeCurrency.symbol) || 'ETH').slice(0, 12);
+          const ok = await openConfirm({ kind: 'add-chain', origin, chainId, netName: name, rpc, symbol, explorer });
+          if (!ok) throw failLog(providerError(4001, 'User rejected adding network'), { kind: 'add-chain', origin });
           settings.networks.push({
             chainId,
-            name: String(p.chainName || ('Chain ' + chainId)).slice(0, 60),
+            name,
             rpc,
-            symbol: String((p.nativeCurrency && p.nativeCurrency.symbol) || 'ETH').slice(0, 12),
+            symbol,
             testnet: false,
             explorer,
           });
           saveSettings();
+        } else if (!settings.approvedOrigins.includes(origin)) {
+          const net = getNetwork(chainId);
+          const ok = await openConfirm({ kind: 'switch-chain', origin, chainId, netName: net.name });
+          if (!ok) throw failLog(providerError(4001, 'User rejected network switch'), { kind: 'switch-chain', origin });
         }
         settings.chainId = chainId;
         saveSettings();
@@ -311,8 +412,12 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
         logActivity({ kind: 'add-chain', status: 'ok', origin, netName: (getNetwork(chainId) || {}).name || String(chainId) });
         return null;
       }
+      case 'eth_sign': {
+        throw providerError(4200, 'eth_sign is disabled for security');
+      }
       case 'eth_sendTransaction': {
         if (!signer) throw providerError(4100, 'No wallet connected');
+        requireApprovedOrigin();
         const tx = params[0] || {};
         const chainId = settings.chainId;
         const net = getNetwork(chainId);
@@ -377,9 +482,14 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       }
       case 'personal_sign': {
         if (!signer) throw providerError(4100, 'No wallet connected');
+        requireApprovedOrigin();
         const auto = !!settings.autoSign[settings.chainId];
         if (!auto) {
-          const ok = await openConfirm({ kind: 'sign', origin, message: params[0] });
+          let previewMsg = String(params[0] || '');
+          if (/^0x[0-9a-fA-F]+$/.test(previewMsg)) {
+            try { previewMsg = ethers.toUtf8String(previewMsg); } catch {}
+          }
+          const ok = await openConfirm({ kind: 'sign', origin, message: previewMsg.slice(0, 1200) });
           if (!ok) throw failLog(providerError(4001, 'Rejected'), { kind: 'sign', origin, auto });
         }
         const sig = await signer.signMessage(ethers.isBytesLike(params[0]) ? ethers.getBytes(params[0]) : params[0]);
@@ -388,12 +498,29 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
       }
       case 'eth_signTypedData_v4': {
         if (!signer) throw providerError(4100, 'No wallet connected');
+        requireApprovedOrigin();
+        let typed;
+        try { typed = JSON.parse(params[1]); } catch { throw providerError(-32602, 'Invalid typed data JSON'); }
+        if (!typed || typeof typed !== 'object' || !typed.domain || !typed.types || !typed.message) {
+          throw providerError(-32602, 'Invalid EIP-712 typed data');
+        }
+        if (typed.domain.chainId != null && Number(typed.domain.chainId) !== settings.chainId) {
+          throw providerError(-32602, 'Typed data chainId does not match active network');
+        }
         const auto = !!settings.autoSign[settings.chainId];
         if (!auto) {
-          const ok = await openConfirm({ kind: 'sign-typed', origin });
+          let msgPreview = '';
+          try { msgPreview = JSON.stringify(typed.message, null, 2).slice(0, 800); } catch {}
+          const ok = await openConfirm({
+            kind: 'sign-typed',
+            origin,
+            domainName: String(typed.domain.name || ''),
+            verifyingContract: String(typed.domain.verifyingContract || ''),
+            primaryType: String(typed.primaryType || ''),
+            messagePreview: msgPreview,
+          });
           if (!ok) throw failLog(providerError(4001, 'Rejected'), { kind: 'sign-typed', origin, auto });
         }
-        const typed = JSON.parse(params[1]);
         const types = { ...typed.types };
         delete types.EIP712Domain;
         const sig = await signer.signTypedData(typed.domain, types, typed.message);
@@ -416,7 +543,6 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     clearActivity: () => { activity = []; try { fs.writeFileSync(activityPath, '[]'); } catch {} },
     importPrivateKey,
     removeWallet,
-    revealPrivateKey,
     getAddress: () => (signer ? signer.address : null),
     getPublicState: () => ({
       address: signer ? signer.address : null,
@@ -430,6 +556,7 @@ function createWallet({ instanceId, getLabel, userDataPath, getMainWindow, broad
     setAutoSign: (chainId, value) => { settings.autoSign[chainId] = !!value; saveSettings(); },
     setGasCap: (gwei) => { settings.gasCapGwei = (gwei === null || gwei === '' ? null : Number(gwei)); saveSettings(); },
     addNetwork,
+    updateNetwork,
     removeNetwork,
     setNetworkGas,
     isTestnet: (chainId) => { const n = getNetwork(chainId); return !!(n && n.testnet); },

@@ -37,12 +37,22 @@ html, body {
   width: 46px;
   height: 46px;
   border-radius: 16px;
+  border: none;
+  color: #fff;
+  cursor: pointer;
   background: linear-gradient(135deg, #7c5cff, #4cc9f0);
   display: grid;
   place-items: center;
   font-weight: 700;
+  font-size: 16px;
   letter-spacing: -1px;
   margin-bottom: 6px;
+  transition: transform 0.15s ease, filter 0.15s ease;
+}
+
+.brand:hover {
+  filter: brightness(1.1);
+  transform: scale(1.03);
 }
 
 .nav-list {
@@ -412,6 +422,14 @@ select {
 }
 .nav-btn:hover:not(:disabled) { background: #222737; color: var(--text); }
 .nav-btn:disabled { opacity: .35; cursor: default; }
+@keyframes mmSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+#navReload.spinning {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: mmSpin 0.85s linear infinite;
+  color: var(--accent, #5b8cff);
+}
 .address-bar {
   flex: 1;
   width: auto;

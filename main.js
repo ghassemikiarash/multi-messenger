@@ -7,8 +7,11 @@ const net = require('net');
 const attachNativeMenus = require('./native-menus');
 const { createWallet, resolveConfirm } = require('./wallet');
 const vpn = require('./vpn-manager');
+const fpMgr = require('./fingerprint-manager');
+const { createPasswordManager } = require('./password-manager');
 
 const walletManager = new Map(); // instanceId -> wallet instance, fully isolated per profile
+const popupInstanceMap = new WeakMap(); // child popup webContents -> instanceId
 let ElectronBlocker = null;
 try { ElectronBlocker = require('@ghostery/adblocker-electron').ElectronBlocker; } catch { ElectronBlocker = null; }
 
@@ -25,7 +28,8 @@ let rightPanelWidth = 0;
 let audioState = {};
 const tabLastUsed = {};
 const catalog = require('./catalog.json');
-const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36';
+app.userAgentFallback = CHROME_UA;
 let userDataPath, statePath, lockPath, state, mainWindow;
 let cachedLock = null;
 let views = {}; // key: `${instanceId}::${tabId}`
@@ -66,48 +70,24 @@ function stopAllVpnTunnels() {
 async function applySpoofToWebContents(instanceId, wc) {
   if (!wc || wc.isDestroyed()) return;
   const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
-  const p = inst && inst.proxy;
-  const geo = vpnGeoByInstance[instanceId];
+  const fp = inst && inst.fingerprint && inst.fingerprint.enabled ? inst.fingerprint : null;
 
   try {
     if (typeof wc.setWebRTCIPHandlingPolicy === 'function') {
-      wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+      const webrtcMode = fp && fp.scripts ? fp.scripts.webrtc : 'masked';
+      wc.setWebRTCIPHandlingPolicy(webrtcMode === 'enabled' ? 'default' : 'disable_non_proxied_udp');
     }
   } catch {}
 
-  const shouldSpoof = !!(p && p.enabled && p.autoMatchIp !== false && geo);
+  const targetUa = (fp && fp.browser && (fp.browser.headersUa || fp.browser.jsUa)) || CHROME_UA;
+  try { wc.setUserAgent(targetUa); } catch {}
+  try { wc.session.setUserAgent(targetUa); } catch {}
+
+  // Never attach wc.debugger (CDP) to browsing tabs: anti-bot systems (Cloudflare Turnstile,
+  // Google reCAPTCHA) detect attached CDP debuggers and hang/fail verification.
+  // Timezone, locale, geolocation, and Client Hints are spoofed via preload + onBeforeSendHeaders.
   try {
-    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
-  } catch {
-    return;
-  }
-  try {
-    if (shouldSpoof) {
-      const tz = (p.customTimezone && String(p.customTimezone).trim()) || geo.timezone;
-      const loc = (p.customLocale && String(p.customLocale).trim()) || geo.locale || 'en-US';
-      const acceptLang = geo.acceptLanguage || (loc + ',en;q=0.8');
-      if (tz) await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: tz }).catch(() => {});
-      if (geo.lat != null && geo.lon != null) {
-        await wc.debugger.sendCommand('Emulation.setGeolocationOverride', {
-          latitude: Number(geo.lat),
-          longitude: Number(geo.lon),
-          accuracy: 85,
-        }).catch(() => {});
-      }
-      if (loc) await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: loc }).catch(() => {});
-      await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
-        userAgent: CHROME_UA,
-        acceptLanguage: acceptLang,
-      }).catch(() => {});
-    } else {
-      await wc.debugger.sendCommand('Emulation.clearGeolocationOverride').catch(() => {});
-      await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' }).catch(() => {});
-      await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: '' }).catch(() => {});
-      await wc.debugger.sendCommand('Emulation.setUserAgentOverride', {
-        userAgent: CHROME_UA,
-        acceptLanguage: 'en-US,en;q=0.9',
-      }).catch(() => {});
-    }
+    if (wc.debugger && wc.debugger.isAttached()) wc.debugger.detach();
   } catch {}
 }
 
@@ -635,6 +615,22 @@ async function initAdblock() {
       read: fs.promises.readFile,
       write: fs.promises.writeFile,
     });
+    const isCaptchaOrAuthUrl = (u) => /:\/\/([^/]*\.)?(challenges\.cloudflare\.com|recaptcha\.net|arkoselabs\.com|funcaptcha\.com|hcaptcha\.com|x\.com|twitter\.com|twimg\.com)\b|google\.com\/recaptcha|gstatic\.com\/recaptcha|\/cdn-cgi\/challenge-platform\//i.test(String(u || ''));
+    const origBeforeReq = blocker.onBeforeRequest.bind(blocker);
+    blocker.onBeforeRequest = (details, callback) => {
+      if (isCaptchaOrAuthUrl(details.url) || isCaptchaOrAuthUrl(details.referrer)) return callback({});
+      return origBeforeReq(details, callback);
+    };
+    const origHeadersRec = blocker.onHeadersReceived.bind(blocker);
+    blocker.onHeadersReceived = (details, callback) => {
+      if (isCaptchaOrAuthUrl(details.url)) return callback({});
+      return origHeadersRec(details, callback);
+    };
+    const origCosmetic = blocker.onInjectCosmeticFilters.bind(blocker);
+    blocker.onInjectCosmeticFilters = async (event, url, msg) => {
+      if (isCaptchaOrAuthUrl(url)) return;
+      return origCosmetic(event, url, msg);
+    };
     const pending = pendingBlockerViews;
     pendingBlockerViews = [];
     pending.forEach(({ partition, view }) => {
@@ -645,12 +641,35 @@ async function initAdblock() {
   }
 }
 
+function isAdblockDisabledForInstance(instanceId) {
+  const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+  return !!(inst && inst.fingerprint && inst.fingerprint.scripts && inst.fingerprint.scripts.adblock === 'disabled');
+}
+
 function attachBlockerToPartition(partition, view) {
+  const instanceId = partition.startsWith('persist:') ? partition.slice('persist:'.length) : partition;
+  if (isAdblockDisabledForInstance(instanceId)) return;
   if (blockedPartitions.has(partition)) return;
   if (!blocker) { pendingBlockerViews.push({ partition, view }); return; }
   try {
     blocker.enableBlockingInSession(view.webContents.session);
     blockedPartitions.add(partition);
+  } catch {}
+}
+
+function syncBlockerForInstance(inst) {
+  if (!blocker || !inst) return;
+  const partition = 'persist:' + inst.instanceId;
+  const ses = session.fromPartition(partition);
+  const disabled = isAdblockDisabledForInstance(inst.instanceId);
+  try {
+    if (disabled && blockedPartitions.has(partition)) {
+      blocker.disableBlockingInSession(ses);
+      blockedPartitions.delete(partition);
+    } else if (!disabled && !blockedPartitions.has(partition)) {
+      blocker.enableBlockingInSession(ses);
+      blockedPartitions.add(partition);
+    }
   } catch {}
 }
 
@@ -663,9 +682,26 @@ function applyPrivacyHeaders(partition, ses) {
       if (killSwitchTripped.has(partition)) {
         return callback({ cancel: true });
       }
-      details.requestHeaders['DNT'] = '1';
-      details.requestHeaders['Sec-GPC'] = '1';
       const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+      const fp = inst && inst.fingerprint && inst.fingerprint.enabled ? inst.fingerprint : null;
+      if (fp && fp.browser && fp.browser.headersUa) {
+        details.requestHeaders['User-Agent'] = fp.browser.headersUa;
+        const chMeta = fpMgr.getClientHintsMeta(fp);
+        if (!chMeta) {
+          Object.keys(details.requestHeaders).forEach((k) => {
+            if (/^sec-ch-ua/i.test(k)) delete details.requestHeaders[k];
+          });
+        } else {
+          details.requestHeaders['Sec-CH-UA'] = chMeta.secChUa;
+          details.requestHeaders['Sec-CH-UA-Platform'] = chMeta.secChUaPlatform;
+          details.requestHeaders['Sec-CH-UA-Mobile'] = chMeta.secChUaMobile;
+        }
+      } else {
+        details.requestHeaders['User-Agent'] = CHROME_UA;
+        details.requestHeaders['Sec-CH-UA'] = '"Not/A)Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"';
+        details.requestHeaders['Sec-CH-UA-Platform'] = '"Windows"';
+        details.requestHeaders['Sec-CH-UA-Mobile'] = '?0';
+      }
       const geo = vpnGeoByInstance[instanceId];
       if (inst && inst.proxy && inst.proxy.enabled && inst.proxy.autoMatchIp !== false && geo && geo.acceptLanguage) {
         details.requestHeaders['Accept-Language'] = geo.acceptLanguage;
@@ -679,8 +715,9 @@ function applyPermissionHandlers(partition, ses) {
   if (permissionPartitions.has(partition)) return;
   permissionPartitions.add(partition);
   const instanceId = partition.startsWith('persist:') ? partition.slice('persist:'.length) : partition;
+  const grantedNotifications = new Set();
   try {
-    ses.setPermissionRequestHandler((_wc, permission, callback) => {
+    ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
       if (permission === 'geolocation') {
         const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
         const geo = vpnGeoByInstance[instanceId];
@@ -690,24 +727,29 @@ function applyPermissionHandlers(partition, ses) {
         return callback(false);
       }
       if (permission === 'notifications') {
-        return callback(state && state.settings ? state.settings.notifications !== false : true);
+        const allow = state && state.settings ? state.settings.notifications !== false : true;
+        if (allow && details && details.requestingUrl) {
+          try { grantedNotifications.add(new URL(details.requestingUrl).origin); } catch {}
+        }
+        return callback(allow);
       }
       if (permission === 'media' || permission === 'clipboard-read' || permission === 'fullscreen') {
         return callback(true);
       }
       callback(false);
     });
-    ses.setPermissionCheckHandler((_wc, permission) => {
+    ses.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
       if (permission === 'geolocation') {
         const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
         const geo = vpnGeoByInstance[instanceId];
         if (inst && inst.proxy && inst.proxy.enabled) {
           return !!(inst.proxy.autoMatchIp !== false && geo && geo.lat != null && geo.lon != null);
         }
-        if (proxyAuthByPartition.has(partition)) return false;
+        return false;
       }
       if (permission === 'notifications') {
-        return state && state.settings ? state.settings.notifications !== false : true;
+        if (state && state.settings && state.settings.notifications === false) return false;
+        return !!(requestingOrigin && grantedNotifications.has(requestingOrigin));
       }
       return true;
     });
@@ -726,11 +768,11 @@ function seedState() {
       folderId: null,
       tabs: [{ id: 'tab-1', url: def.url, title: def.name }],
       activeTabId: 'tab-1',
+      bookmarks: [],
     })),
     activeId: catalog[0] ? catalog[0].appId + '-1' : null,
     order: catalog.slice(0, 4).map((d) => d.appId + '-1'),
     settings: { language: 'en', notifications: true, autoLockMinutes: 0, autoSleepMinutes: 20, showBookmarksBar: true },
-    bookmarks: [],
   };
 }
 
@@ -738,12 +780,18 @@ function loadState() {
   try {
     const raw = JSON.parse(fs.readFileSync(statePath, 'utf-8'));
     if (!raw || !Array.isArray(raw.instances)) return seedState();
-    const instances = raw.instances.filter((i) => i && i.instanceId && i.url).map((i) => {
-      if (!Array.isArray(i.tabs) || !i.tabs.length) {
-        return { ...i, tabs: [{ id: 'tab-1', url: i.url, title: i.label }], activeTabId: 'tab-1' };
+    const legacyBookmarks = Array.isArray(raw.bookmarks) ? raw.bookmarks.filter((b) => b && b.id && typeof b.url === 'string') : [];
+    const activeIdRaw = raw.activeId;
+    const instances = raw.instances.filter((i) => i && i.instanceId && i.url).map((i, idx) => {
+      const bm = Array.isArray(i.bookmarks)
+        ? i.bookmarks.filter((b) => b && b.id && typeof b.url === 'string')
+        : ((legacyBookmarks.length && ((activeIdRaw && i.instanceId === activeIdRaw) || (!activeIdRaw && idx === 0))) ? legacyBookmarks.map((b) => ({ ...b })) : []);
+      const base = { ...i, bookmarks: bm };
+      if (!Array.isArray(base.tabs) || !base.tabs.length) {
+        return { ...base, tabs: [{ id: 'tab-1', url: base.url, title: base.label }], activeTabId: 'tab-1' };
       }
-      if (!i.activeTabId || !i.tabs.some((t) => t.id === i.activeTabId)) i.activeTabId = i.tabs[0].id;
-      return i;
+      if (!base.activeTabId || !base.tabs.some((t) => t.id === base.activeTabId)) base.activeTabId = base.tabs[0].id;
+      return base;
     });
     if (!instances.length) return seedState();
     return {
@@ -759,7 +807,6 @@ function loadState() {
         showBookmarksBar: true,
         ...(raw.settings || {}),
       },
-      bookmarks: Array.isArray(raw.bookmarks) ? raw.bookmarks.filter((b) => b && b.id && typeof b.url === 'string') : [],
     };
   } catch {
     return seedState();
@@ -859,7 +906,7 @@ function openNewTab(instanceId, customUrl) {
   if (!inst) return;
   const appDef = catalog.find((a) => a.appId === inst.appId);
   const url = (customUrl && isSafeHttpUrl(customUrl)) ? customUrl : ((appDef && appDef.url) || 'https://www.google.com');
-  const id = 'tab-' + Date.now();
+  const id = 'tab-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
   inst.tabs = inst.tabs || [];
   inst.tabs.push({ id, url, title: 'New Tab' });
   inst.activeTabId = id;
@@ -962,12 +1009,16 @@ function createViewForTab(instance, tab) {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: true,
       preload: path.join(__dirname, 'renderer', 'wallet-preload.js'),
       additionalArguments: ['--mm-instance-id=' + instance.instanceId],
     },
   });
   const wc = view.webContents;
-  wc.setUserAgent(CHROME_UA);
+  const fpUa = instance.fingerprint && instance.fingerprint.enabled && instance.fingerprint.browser && (instance.fingerprint.browser.headersUa || instance.fingerprint.browser.jsUa);
+  const initialUa = fpUa || CHROME_UA;
+  wc.setUserAgent(initialUa);
+  try { wc.session.setUserAgent(initialUa); } catch {}
   try { wc.setAudioMuted(!!tab.muted); } catch {}
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || !input.control) return;
@@ -980,9 +1031,46 @@ function createViewForTab(instance, tab) {
       mainWindow.webContents.send('shortcut', 'bookmarks-bar');
     }
   });
-  wc.setWindowOpenHandler(({ url }) => {
-    if (isSafeHttpUrl(url)) wc.loadURL(url);
+  wc.setWindowOpenHandler(({ url, features }) => {
+    if (!isSafeHttpUrl(url)) return { action: 'deny' };
+    const isPopup = !!(features && /(width|height|popup|left|top)/i.test(features)) ||
+      /accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|\/oauth|\/auth\/|auth\.privy\.io/i.test(url);
+    if (isPopup) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 680,
+          parent: mainWindow || undefined,
+          autoHideMenuBar: true,
+          webPreferences: {
+            partition,
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+            nodeIntegrationInSubFrames: true,
+            preload: path.join(__dirname, 'renderer', 'wallet-preload.js'),
+            additionalArguments: ['--mm-instance-id=' + instance.instanceId],
+          },
+        },
+      };
+    }
+    openNewTab(instance.instanceId, url);
     return { action: 'deny' };
+  });
+  wc.on('did-create-window', (childWin) => {
+    try {
+      const cwc = childWin.webContents;
+      popupInstanceMap.set(cwc, instance.instanceId);
+      cwc.setUserAgent(initialUa);
+      applySpoofToWebContents(instance.instanceId, cwc);
+      cwc.on('will-navigate', (event, navUrl) => {
+        if (!isSafeHttpUrl(navUrl)) event.preventDefault();
+      });
+    } catch {}
+  });
+  wc.on('will-navigate', (event, url) => {
+    if (!isSafeHttpUrl(url)) event.preventDefault();
   });
   applyPrivacyHeaders(partition, wc.session);
   applyPermissionHandlers(partition, wc.session);
@@ -1075,7 +1163,6 @@ function sendUi() {
     version: app.getVersion(),
     overlayOpen,
     settings: state.settings,
-    bookmarks: state.bookmarks,
     audio: audioState,
     vpnStatus: vpnRuntimeStatus,
     vpnError: vpnRuntimeError,
@@ -1140,7 +1227,6 @@ function setupIpc() {
     catalog,
     version: app.getVersion(),
     settings: state.settings,
-    bookmarks: state.bookmarks,
     audio: audioState,
     vpnStatus: vpnRuntimeStatus,
     vpnError: vpnRuntimeError,
@@ -1181,6 +1267,7 @@ function setupIpc() {
       folderId: null,
       tabs: [{ id: 'tab-1', url, title: label }],
       activeTabId: 'tab-1',
+      bookmarks: [],
     };
     state.instances.push(instance);
     state.order.push(instanceId);
@@ -1198,7 +1285,6 @@ function setupIpc() {
       if (view) {
         try {
           if (mainWindow.getBrowserView() === view) mainWindow.setBrowserView(null);
-          await view.webContents.session.clearStorageData();
         } catch {}
         try { view.webContents.close(); } catch {}
         delete views[key];
@@ -1206,9 +1292,24 @@ function setupIpc() {
         delete tabLastUsed[key];
       }
     }
+    const partition = 'persist:' + instanceId;
+    try {
+      const ses = session.fromPartition(partition);
+      await ses.clearStorageData();
+      await ses.clearCache();
+    } catch {}
+    blockedPartitions.delete(partition);
+    headerPartitions.delete(partition);
+    permissionPartitions.delete(partition);
+    proxyAuthByPartition.delete(partition);
+    killSwitchTripped.delete(partition);
+    delete vpnGeoByInstance[instanceId];
+    delete vpnRuntimeStatus[instanceId];
+    delete vpnRuntimeError[instanceId];
     stopVpnTunnel(instanceId);
     walletManager.delete(instanceId);
     try { fs.rmSync(path.join(userDataPath, 'wallets', instanceId), { recursive: true, force: true }); } catch {}
+    try { getPwMgr().removeProfile(instanceId); } catch {}
     state.instances = state.instances.filter((i) => i.instanceId !== instanceId);
     state.order = state.order.filter((id) => id !== instanceId);
     state.folders.forEach((f) => { f.itemIds = (f.itemIds || []).filter((id) => id !== instanceId); });
@@ -1221,6 +1322,127 @@ function setupIpc() {
   ipcMain.on('new-tab', (_e, arg) => {
     if (typeof arg === 'string') openNewTab(arg);
     else if (arg && arg.instanceId) openNewTab(arg.instanceId, arg.url);
+  });
+
+  ipcMain.handle('open-url-all-profiles', (_e, payload) => {
+    const rawUrl = payload && payload.url;
+    const newTab = !payload || payload.newTab !== false;
+    const target = normalizeAddress(rawUrl);
+    if (!target || !isSafeHttpUrl(target)) {
+      return { ok: false, error: 'Please enter a valid http/https URL' };
+    }
+    const baseTs = Date.now();
+    state.instances.forEach((inst, idx) => {
+      inst.tabs = Array.isArray(inst.tabs) && inst.tabs.length ? inst.tabs : [{ id: 'tab-1', url: inst.url, title: inst.label }];
+      if (newTab) {
+        const id = 'tab-' + baseTs + '-' + idx;
+        const tab = { id, url: target, title: 'New Tab' };
+        inst.tabs.push(tab);
+        inst.activeTabId = id;
+        createViewForTab(inst, tab);
+      } else {
+        let tab = inst.tabs.find((t) => t.id === inst.activeTabId) || inst.tabs[0];
+        tab.url = target;
+        inst.activeTabId = tab.id;
+        const existingView = views[tabKey(inst.instanceId, tab.id)];
+        if (existingView && !existingView.webContents.isDestroyed()) {
+          try { existingView.webContents.loadURL(target); } catch {}
+        } else {
+          createViewForTab(inst, tab);
+        }
+      }
+    });
+    saveStateSoon();
+    if (state.activeId) switchTo(state.activeId);
+    else sendUi();
+    return { ok: true, count: state.instances.length, url: target };
+  });
+
+  ipcMain.handle('close-url-all-profiles', (_e, payload) => {
+    const rawUrl = payload && payload.url;
+    const target = normalizeAddress(rawUrl);
+    if (!target || !isSafeHttpUrl(target)) {
+      return { ok: false, error: 'Please enter a valid http/https URL' };
+    }
+    let parsedTarget;
+    try { parsedTarget = new URL(target); } catch { return { ok: false, error: 'Invalid URL' }; }
+    const normHost = (h) => String(h || '').replace(/^www\./i, '').toLowerCase();
+    const targetHost = normHost(parsedTarget.hostname);
+    const targetPath = parsedTarget.pathname.replace(/\/+$/, '');
+    const targetSearch = parsedTarget.search || '';
+    const isRootOnly = !targetPath && !targetSearch;
+    const targetFull = parsedTarget.origin.toLowerCase() + targetPath + targetSearch;
+
+    const matchesUrl = (candidate) => {
+      if (!candidate || !isSafeHttpUrl(candidate)) return false;
+      try {
+        const u = new URL(candidate);
+        if (normHost(u.hostname) !== targetHost) return false;
+        if (isRootOnly) return true;
+        const cPath = u.pathname.replace(/\/+$/, '');
+        const cFull = u.origin.toLowerCase() + cPath + (u.search || '');
+        if (cFull === targetFull) return true;
+        if (!targetSearch && (u.origin.toLowerCase() + cPath) === (parsedTarget.origin.toLowerCase() + targetPath)) return true;
+        return false;
+      } catch {
+        return false;
+      }
+    };
+
+    let closedTabs = 0;
+    let affectedProfiles = 0;
+    const baseTs = Date.now();
+
+    state.instances.forEach((inst, pIdx) => {
+      if (!Array.isArray(inst.tabs) || !inst.tabs.length) return;
+      const toClose = [];
+      const toKeep = [];
+      inst.tabs.forEach((tab) => {
+        const key = tabKey(inst.instanceId, tab.id);
+        const view = views[key];
+        let liveUrl = '';
+        if (view && !view.webContents.isDestroyed()) {
+          try { liveUrl = view.webContents.getURL(); } catch {}
+        }
+        if (matchesUrl(liveUrl) || matchesUrl(tab.url)) toClose.push(tab);
+        else toKeep.push(tab);
+      });
+      if (!toClose.length) return;
+
+      affectedProfiles += 1;
+      closedTabs += toClose.length;
+      toClose.forEach((tab) => {
+        const key = tabKey(inst.instanceId, tab.id);
+        const view = views[key];
+        if (view) {
+          try {
+            if (mainWindow && mainWindow.getBrowserView() === view) mainWindow.setBrowserView(null);
+            view.webContents.close();
+          } catch {}
+          delete views[key];
+          delete audioState[key];
+          delete tabLastUsed[key];
+        }
+      });
+
+      if (toKeep.length) {
+        inst.tabs = toKeep;
+        if (!toKeep.some((t) => t.id === inst.activeTabId)) {
+          inst.activeTabId = toKeep[toKeep.length - 1].id;
+        }
+      } else {
+        const appDef = catalog.find((a) => a.appId === inst.appId);
+        const fallback = (appDef && appDef.url && !matchesUrl(appDef.url)) ? appDef.url : 'https://www.google.com';
+        const id = 'tab-' + baseTs + '-r' + pIdx;
+        inst.tabs = [{ id, url: fallback, title: inst.label || 'New Tab' }];
+        inst.activeTabId = id;
+      }
+    });
+
+    saveStateSoon();
+    if (state.activeId) switchTo(state.activeId);
+    else sendUi();
+    return { ok: true, closedTabs, affectedProfiles };
   });
 
   ipcMain.on('close-tab', (_e, { instanceId, tabId }) => {
@@ -1369,6 +1591,11 @@ function setupIpc() {
     if (payload.customIcon !== undefined) {
       inst.customIcon = payload.customIcon || null;
     }
+    if (payload.fingerprint !== undefined) {
+      inst.fingerprint = payload.fingerprint ? fpMgr.sanitizeFingerprint(payload.fingerprint) : null;
+      syncBlockerForInstance(inst);
+      await applySpoofToInstanceViews(inst.instanceId);
+    }
     if (payload.proxy !== undefined) {
       const p = payload.proxy;
       const baseFlags = {
@@ -1462,6 +1689,25 @@ function setupIpc() {
     sendUi();
     return { ok: true };
   });
+  ipcMain.on('get-profile-fingerprint-script', (e, instanceId) => {
+    const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
+    const p = inst && inst.proxy;
+    const rawGeo = vpnGeoByInstance[instanceId] || null;
+    const shouldSpoofGeo = !!(p && p.enabled && p.autoMatchIp !== false && rawGeo);
+    const geo = shouldSpoofGeo ? {
+      ...rawGeo,
+      timezone: (p.customTimezone && String(p.customTimezone).trim()) || rawGeo.timezone,
+      locale: (p.customLocale && String(p.customLocale).trim()) || rawGeo.locale || 'en-US',
+    } : null;
+    e.returnValue = inst ? fpMgr.buildFingerprintInjectionScript(inst.fingerprint, geo) : '';
+  });
+  ipcMain.handle('generate-fingerprint', (_e, presetId) => fpMgr.generateRandomFingerprint(presetId));
+  ipcMain.handle('get-fingerprint-presets', () => ({
+    browserPresets: fpMgr.BROWSER_PRESETS,
+    webglProfiles: fpMgr.WEBGL_PROFILES,
+    screenProfiles: fpMgr.SCREEN_PROFILES,
+    defaults: fpMgr.defaultFingerprint(),
+  }));
   ipcMain.handle('toggle-profile-vpn', async (_e, instanceId) => {
     const inst = state.instances.find((i) => i.instanceId === instanceId);
     if (!inst) return { ok: false, error: 'Profile not found' };
@@ -1471,6 +1717,59 @@ function setupIpc() {
     saveStateSoon();
     sendUi();
     return { ok: true, enabled: inst.proxy.enabled, status: vpnRuntimeStatus[instanceId] || 'off' };
+  });
+  ipcMain.handle('toggle-profile-fingerprint', async (_e, instanceId) => {
+    const inst = state.instances.find((i) => i.instanceId === instanceId);
+    if (!inst) return { ok: false, error: 'Profile not found' };
+    if (!inst.fingerprint) {
+      inst.fingerprint = fpMgr.defaultFingerprint();
+      inst.fingerprint.enabled = true;
+    } else {
+      inst.fingerprint.enabled = !inst.fingerprint.enabled;
+    }
+    syncBlockerForInstance(inst);
+    await applySpoofToInstanceViews(inst.instanceId);
+    const activeView = views[tabKey(inst.instanceId, inst.activeTabId)];
+    if (activeView && !activeView.webContents.isDestroyed()) {
+      try { activeView.webContents.reload(); } catch {}
+    }
+    saveStateSoon();
+    sendUi();
+    return { ok: true, enabled: !!inst.fingerprint.enabled };
+  });
+  ipcMain.handle('set-all-vpn', async (_e, enabled) => {
+    const target = !!enabled;
+    let count = 0;
+    for (const inst of state.instances) {
+      if (!inst.proxy) continue;
+      inst.proxy.enabled = target;
+      await applyProxyToInstance(inst);
+      count++;
+    }
+    saveStateSoon();
+    sendUi();
+    return { ok: true, count, enabled: target };
+  });
+  ipcMain.handle('set-all-fingerprint', async (_e, enabled) => {
+    const target = !!enabled;
+    let count = 0;
+    for (const inst of state.instances) {
+      if (!inst.fingerprint) {
+        if (!target) continue;
+        inst.fingerprint = fpMgr.defaultFingerprint();
+      }
+      inst.fingerprint.enabled = target;
+      syncBlockerForInstance(inst);
+      await applySpoofToInstanceViews(inst.instanceId);
+      const activeView = views[tabKey(inst.instanceId, inst.activeTabId)];
+      if (activeView && !activeView.webContents.isDestroyed()) {
+        try { activeView.webContents.reload(); } catch {}
+      }
+      count++;
+    }
+    saveStateSoon();
+    sendUi();
+    return { ok: true, count, enabled: target };
   });
   ipcMain.handle('test-profile-proxy', async (_e, instanceId) => {
     const inst = state.instances.find((i) => i.instanceId === instanceId);
@@ -1541,6 +1840,7 @@ function setupIpc() {
     return { ok: true };
   });
   ipcMain.on('lock-now', () => {
+    try { getPwMgr().lock(); } catch {}
     const lock = loadLock();
     if (!lock.enabled) return;
     overlayOpen = true;
@@ -1593,9 +1893,20 @@ function setupIpc() {
       return { ok: false, error: 'Update failed' };
     }
   });
-  ipcMain.on('open-external', (_e, url) => { if (isSafeHttpUrl(url)) shell.openExternal(url); });
+  ipcMain.on('open-external', (e, url) => {
+    if (mainWindow && !mainWindow.isDestroyed() && e.sender === mainWindow.webContents && isSafeHttpUrl(url)) {
+      shell.openExternal(url);
+    }
+  });
 
-  // ---- Bookmarks ----
+  // ---- Bookmarks (isolated per profile) ----
+  const getActiveProfileBookmarks = (instanceId) => {
+    const targetId = instanceId || state.activeId;
+    const inst = state.instances.find((i) => i.instanceId === targetId);
+    if (!inst) return null;
+    if (!Array.isArray(inst.bookmarks)) inst.bookmarks = [];
+    return inst;
+  };
   const cleanTitle = (t, url) => {
     const x = String(t || '').trim().slice(0, 80);
     if (x) return x;
@@ -1610,14 +1921,18 @@ function setupIpc() {
   };
   ipcMain.on('toggle-bookmark', (_e, { title, url }) => {
     if (!isSafeHttpUrl(url) || String(url).length > 2000) return;
-    const idx = state.bookmarks.findIndex((b) => b.url === url);
-    if (idx >= 0) state.bookmarks.splice(idx, 1);
-    else state.bookmarks.push({ id: 'bm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5), title: cleanTitle(title, url), url });
+    const inst = getActiveProfileBookmarks();
+    if (!inst) return;
+    const idx = inst.bookmarks.findIndex((b) => b.url === url);
+    if (idx >= 0) inst.bookmarks.splice(idx, 1);
+    else inst.bookmarks.push({ id: 'bm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5), title: cleanTitle(title, url), url });
     saveStateSoon();
     sendUi();
   });
   ipcMain.on('rename-bookmark', (_e, { id, title }) => {
-    const b = state.bookmarks.find((x) => x.id === id);
+    const inst = getActiveProfileBookmarks();
+    if (!inst) return;
+    const b = inst.bookmarks.find((x) => x.id === id);
     if (!b) return;
     b.title = cleanTitle(title, b.url);
     saveStateSoon();
@@ -1631,13 +1946,15 @@ function setupIpc() {
     else view.webContents.loadURL(url);
   });
   ipcMain.on('bookmark-menu', (_e, id) => {
-    const b = state.bookmarks.find((x) => x.id === id);
+    const inst = getActiveProfileBookmarks();
+    if (!inst) return;
+    const b = inst.bookmarks.find((x) => x.id === id);
     if (!b) return;
     Menu.buildFromTemplate([
       { label: 'Open in new tab', click: () => { if (state.activeId) openNewTab(state.activeId, b.url); } },
       { label: 'Rename', click: () => { if (mainWindow) mainWindow.webContents.send('ask-rename', { type: 'bookmark', id: b.id, value: b.title }); } },
       { type: 'separator' },
-      { label: 'Delete bookmark', click: () => { state.bookmarks = state.bookmarks.filter((x) => x.id !== b.id); saveStateSoon(); sendUi(); } },
+      { label: 'Delete bookmark', click: () => { inst.bookmarks = inst.bookmarks.filter((x) => x.id !== b.id); saveStateSoon(); sendUi(); } },
     ]).popup({ window: mainWindow });
   });
   ipcMain.on('bookmarks-bar-menu', () => {
@@ -1663,51 +1980,183 @@ function setupIpc() {
     relayout();
     setTimeout(relayout, 40);
   });
-  ipcMain.handle('wallet-get-activity', (_e, instanceId) => getOrCreateWallet(instanceId).getActivity());
-  ipcMain.handle('wallet-clear-activity', (_e, instanceId) => { getOrCreateWallet(instanceId).clearActivity(); return true; });
+  const isMainWindowSender = (e) => !!(mainWindow && !mainWindow.isDestroyed() && e && e.sender === mainWindow.webContents);
+  const findInstanceIdByWebContents = (wc) => {
+    if (!wc) return null;
+    for (const [k, v] of Object.entries(views)) {
+      if (v && !v.webContents.isDestroyed() && v.webContents === wc) {
+        return k.split('::')[0];
+      }
+    }
+    return popupInstanceMap.get(wc) || null;
+  };
 
-  ipcMain.handle('wallet-request', async (_e, req) => {
-    if (!req || !req.instanceId) return { error: { code: -32602, message: 'Invalid profile ID' } };
-    try { return { result: await getOrCreateWallet(req.instanceId).handleRequest(req) }; }
+  ipcMain.handle('wallet-get-activity', (e, instanceId) => isMainWindowSender(e) ? getOrCreateWallet(instanceId).getActivity() : []);
+  ipcMain.handle('wallet-clear-activity', (e, instanceId) => { if (!isMainWindowSender(e)) return false; getOrCreateWallet(instanceId).clearActivity(); return true; });
+
+  ipcMain.handle('wallet-request', async (e, req) => {
+    if (!req || !req.method) return { error: { code: -32602, message: 'Invalid request' } };
+    if (!e.senderFrame || e.senderFrame !== e.sender.mainFrame) {
+      return { error: { code: 4100, message: 'Wallet requests from subframes are not allowed' } };
+    }
+    const ownerInstanceId = findInstanceIdByWebContents(e.sender);
+    if (!ownerInstanceId) return { error: { code: 4100, message: 'Unknown profile context' } };
+    let safeOrigin = '';
+    try {
+      const u = new URL(e.senderFrame.url || e.sender.getURL() || '');
+      if (u.protocol === 'https:' || u.protocol === 'http:') safeOrigin = u.origin;
+    } catch {}
+    if (!safeOrigin) return { error: { code: 4100, message: 'Untrusted origin' } };
+    try { return { result: await getOrCreateWallet(ownerInstanceId).handleRequest({ method: req.method, params: req.params, origin: safeOrigin }) }; }
     catch (err) { return { error: { code: err.code || -32603, message: err.message || 'Wallet error' } }; }
   });
-  ipcMain.on('wallet-confirm-response', (_e, { id, approved }) => resolveConfirm(id, approved));
-  ipcMain.handle('wallet-get-state', (_e, instanceId) => getOrCreateWallet(instanceId).getPublicState());
-  ipcMain.handle('wallet-import-key', (_e, { instanceId, pk }) => {
+  ipcMain.on('wallet-confirm-response', (e, { id, approved }) => { if (isMainWindowSender(e)) resolveConfirm(id, approved); });
+  ipcMain.handle('wallet-get-state', (e, instanceId) => isMainWindowSender(e) ? getOrCreateWallet(instanceId).getPublicState() : null);
+  ipcMain.handle('wallet-import-key', (e, { instanceId, pk }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
     try { return { ok: true, address: getOrCreateWallet(instanceId).importPrivateKey(pk) }; }
     catch { return { ok: false, error: 'Invalid private key' }; }
   });
-  ipcMain.handle('wallet-remove', (_e, instanceId) => { getOrCreateWallet(instanceId).removeWallet(); return { ok: true }; });
-  ipcMain.handle('wallet-reveal-key', (_e, payload) => {
-    const instanceId = typeof payload === 'string' ? payload : (payload && payload.instanceId);
-    const password = typeof payload === 'object' && payload ? payload.password : undefined;
-    const lock = loadLock();
-    if (lock.enabled && lock.hash) {
-      if (!password || hashPassword(password, lock.salt) !== lock.hash) {
-        return { ok: false, error: 'Incorrect lock password' };
-      }
-    }
-    return { ok: true, key: getOrCreateWallet(instanceId).revealPrivateKey() };
-  });
-  ipcMain.handle('wallet-set-chain', (_e, { instanceId, chainId }) => { getOrCreateWallet(instanceId).setChain(chainId); return getOrCreateWallet(instanceId).getPublicState(); });
-  ipcMain.handle('wallet-set-autosign', (_e, { instanceId, chainId, value }) => { getOrCreateWallet(instanceId).setAutoSign(chainId, value); return getOrCreateWallet(instanceId).getPublicState(); });
-  ipcMain.handle('wallet-set-gascap', (_e, { instanceId, gwei }) => { getOrCreateWallet(instanceId).setGasCap(gwei); return getOrCreateWallet(instanceId).getPublicState(); });
-  ipcMain.handle('wallet-add-network', (_e, { instanceId, network }) => {
+  ipcMain.handle('wallet-remove', (e, instanceId) => { if (!isMainWindowSender(e)) return { ok: false }; getOrCreateWallet(instanceId).removeWallet(); return { ok: true }; });
+  ipcMain.handle('wallet-set-chain', (e, { instanceId, chainId }) => { if (!isMainWindowSender(e)) return null; getOrCreateWallet(instanceId).setChain(chainId); return getOrCreateWallet(instanceId).getPublicState(); });
+  ipcMain.handle('wallet-set-autosign', (e, { instanceId, chainId, value }) => { if (!isMainWindowSender(e)) return null; getOrCreateWallet(instanceId).setAutoSign(chainId, value); return getOrCreateWallet(instanceId).getPublicState(); });
+  ipcMain.handle('wallet-set-gascap', (e, { instanceId, gwei }) => { if (!isMainWindowSender(e)) return null; getOrCreateWallet(instanceId).setGasCap(gwei); return getOrCreateWallet(instanceId).getPublicState(); });
+  ipcMain.handle('wallet-add-network', (e, { instanceId, network }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
     const w = getOrCreateWallet(instanceId);
     const r = w.addNetwork(network);
     return { ...r, state: w.getPublicState() };
   });
-  ipcMain.handle('wallet-remove-network', (_e, { instanceId, chainId }) => {
+  ipcMain.handle('wallet-update-network', (e, { instanceId, oldChainId, network }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const w = getOrCreateWallet(instanceId);
+    const r = w.updateNetwork(oldChainId, network);
+    return { ...r, state: w.getPublicState() };
+  });
+  ipcMain.handle('wallet-remove-network', (e, { instanceId, chainId }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
     const w = getOrCreateWallet(instanceId);
     const r = w.removeNetwork(chainId);
     return { ...r, state: w.getPublicState() };
   });
-  ipcMain.handle('wallet-set-network-gas', (_e, { instanceId, chainId, gas }) => {
+  ipcMain.handle('wallet-set-network-gas', (e, { instanceId, chainId, gas }) => {
+    if (!isMainWindowSender(e)) return null;
     const w = getOrCreateWallet(instanceId);
     w.setNetworkGas(chainId, gas);
     return w.getPublicState();
   });
-  ipcMain.handle('wallet-is-testnet', (_e, { instanceId, chainId }) => getOrCreateWallet(instanceId).isTestnet(chainId));
+  ipcMain.handle('wallet-is-testnet', (e, { instanceId, chainId }) => isMainWindowSender(e) ? getOrCreateWallet(instanceId).isTestnet(chainId) : false);
+
+  // ---- Per-profile encrypted password manager ----
+  let pwMgr = null;
+  function getPwMgr() {
+    if (!pwMgr) pwMgr = createPasswordManager(userDataPath);
+    return pwMgr;
+  }
+  const pendingPwSaves = {};
+  ipcMain.handle('pw-get-for-origin', (e) => {
+    if (!e.senderFrame || e.senderFrame !== e.sender.mainFrame) return [];
+    const ownerInstanceId = findInstanceIdByWebContents(e.sender);
+    if (!ownerInstanceId) return [];
+    let safeOrigin = '';
+    try {
+      const u = new URL(e.senderFrame.url || e.sender.getURL() || '');
+      if (u.protocol === 'https:' || u.protocol === 'http:') safeOrigin = u.origin;
+    } catch {}
+    if (!safeOrigin) return [];
+    return getPwMgr().getForOrigin(ownerInstanceId, safeOrigin);
+  });
+  ipcMain.on('pw-capture', (e, payload) => {
+    if (!e.senderFrame || e.senderFrame !== e.sender.mainFrame) return;
+    const ownerInstanceId = findInstanceIdByWebContents(e.sender);
+    if (!ownerInstanceId || !payload) return;
+    let safeOrigin = '';
+    try {
+      const u = new URL(e.senderFrame.url || e.sender.getURL() || '');
+      if (u.protocol === 'https:' || u.protocol === 'http:') safeOrigin = u.origin;
+    } catch {}
+    const password = String(payload.password || '');
+    const username = String(payload.username || '').trim().slice(0, 200);
+    if (!safeOrigin || !password) return;
+    const mgr = getPwMgr();
+    if (mgr.isLocked()) return;
+    if (mgr.isNeverOrigin(ownerInstanceId, safeOrigin)) return;
+    if (mgr.hasExact(ownerInstanceId, safeOrigin, username, password)) return;
+    const inst = state.instances.find((i) => i.instanceId === ownerInstanceId);
+    const id = 'pw-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+    pendingPwSaves[id] = { instanceId: ownerInstanceId, origin: safeOrigin, username, password };
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('pw-save-prompt', {
+        id,
+        instanceId: ownerInstanceId,
+        profileLabel: inst ? inst.label : ownerInstanceId,
+        origin: safeOrigin,
+        username,
+        isUpdate: mgr.hasUsername(ownerInstanceId, safeOrigin, username),
+      });
+    }
+  });
+  ipcMain.on('pw-save-decision', (e, { id, action }) => {
+    if (!isMainWindowSender(e)) return;
+    const pending = pendingPwSaves[id];
+    delete pendingPwSaves[id];
+    if (!pending) return;
+    const mgr = getPwMgr();
+    if (action === 'save') {
+      mgr.saveCredential(pending.instanceId, pending.origin, pending.username, pending.password);
+    } else if (action === 'never') {
+      mgr.addNeverOrigin(pending.instanceId, pending.origin);
+    }
+  });
+  ipcMain.handle('pw-list', (e, instanceId) => {
+    if (!isMainWindowSender(e)) return { status: { hasPassword: false, locked: true, autoFill: false }, list: [] };
+    const mgr = getPwMgr();
+    return { status: mgr.getStatus(), list: mgr.listAll(instanceId) };
+  });
+  ipcMain.handle('pw-unlock', (e, { instanceId, password }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const mgr = getPwMgr();
+    const r = mgr.unlock(password);
+    return { ...r, list: r.ok ? mgr.listAll(instanceId) : [] };
+  });
+  ipcMain.handle('pw-lock', (e) => {
+    if (!isMainWindowSender(e)) return null;
+    return getPwMgr().lock();
+  });
+  ipcMain.handle('pw-set-password', (e, { instanceId, currentPassword, newPassword }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const mgr = getPwMgr();
+    const r = mgr.setVaultPassword(currentPassword, newPassword);
+    return { ...r, list: r.ok ? mgr.listAll(instanceId) : [] };
+  });
+  ipcMain.handle('pw-remove-password', (e, { instanceId, currentPassword }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const mgr = getPwMgr();
+    const r = mgr.removeVaultPassword(currentPassword);
+    return { ...r, list: r.ok ? mgr.listAll(instanceId) : [] };
+  });
+  ipcMain.handle('pw-set-autofill', (e, enabled) => {
+    if (!isMainWindowSender(e)) return null;
+    return getPwMgr().setAutoFill(enabled);
+  });
+  ipcMain.handle('pw-upsert', (e, { instanceId, origin, username, password }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    let safeOrigin = '';
+    try {
+      const u = new URL(String(origin || '').trim());
+      if (u.protocol === 'https:' || u.protocol === 'http:') safeOrigin = u.origin;
+    } catch {}
+    if (!safeOrigin) return { ok: false, error: 'Enter a valid URL starting with https:// or http://' };
+    const mgr = getPwMgr();
+    const r = mgr.saveCredential(instanceId, safeOrigin, username, password);
+    return { ...r, status: mgr.getStatus(), list: mgr.listAll(instanceId) };
+  });
+  ipcMain.handle('pw-delete', (e, { instanceId, origin, username }) => {
+    if (!isMainWindowSender(e)) return { status: { hasPassword: false, locked: true, autoFill: false }, list: [] };
+    const mgr = getPwMgr();
+    mgr.deleteCredential(instanceId, origin, username);
+    return { status: mgr.getStatus(), list: mgr.listAll(instanceId) };
+  });
 }
 
 app.on('login', (event, webContents, _details, authInfo, callback) => {
