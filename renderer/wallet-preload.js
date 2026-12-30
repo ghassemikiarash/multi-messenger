@@ -18,8 +18,9 @@ if (instanceId) {
 const isMainFrame = (typeof process !== 'undefined' && typeof process.isMainFrame === 'boolean')
   ? process.isMainFrame
   : (window === window.top);
-if (!isMainFrame) {
-  // Do not expose wallet bridge or window.ethereum in subframes
+const skipWalletInject = /(^|\.)(x\.com|twitter\.com|accounts\.google\.com|appleid\.apple\.com|discord\.com|web\.telegram\.org)$/i.test(location.hostname);
+if (!isMainFrame || skipWalletInject) {
+  // Do not expose wallet bridge or window.ethereum in subframes or social login hosts
 } else {
 contextBridge.exposeInMainWorld('__mmWalletBridge', {
   request: (method, params) => ipcRenderer.invoke('wallet-request', { instanceId, origin: location.origin, method, params }),
@@ -31,13 +32,13 @@ contextBridge.exposeInMainWorld('__mmWalletBridge', {
 // (functions can't cross a context-isolation boundary inside CustomEvent.detail).
 function mainWorldProvider() {
   const bridge = window.__mmWalletBridge;
-  if (!bridge || window.__mmWalletInstalled) return;
-  window.__mmWalletInstalled = true;
+  const INSTALLED = Symbol.for('mm.w.i');
+  if (!bridge || window[INSTALLED]) return;
+  window[INSTALLED] = true;
 
   const listeners = {};
   const provider = {
     isMetaMask: true,
-    isMultiMessenger: true,
     chainId: null,
     networkVersion: null,
     selectedAddress: null,
@@ -97,11 +98,13 @@ function mainWorldProvider() {
 }
 
 try {
-  if (isMainFrame) webFrame.executeJavaScript('(' + mainWorldProvider.toString() + ')();');
+  if (isMainFrame && !skipWalletInject) webFrame.executeJavaScript('(' + mainWorldProvider.toString() + ')();');
 } catch { /* injection failed; page simply won't see the wallet */ }
+}
 
 // Per-profile password autofill & capture (runs in isolated world, main frame only)
 if (isMainFrame && (location.protocol === 'https:' || location.protocol === 'http:')) {
+  const isStrictAuthHost = /(^|\.)(x\.com|twitter\.com|accounts\.google\.com|appleid\.apple\.com)$/i.test(location.hostname);
   let cachedCreds = null;
   let lastTypedUsername = '';
 
@@ -139,6 +142,7 @@ if (isMainFrame && (location.protocol === 'https:' || location.protocol === 'htt
   };
 
   const tryAutofill = async () => {
+    if (isStrictAuthHost) return;
     try {
       const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
       const userCandidates = Array.from(document.querySelectorAll('input[autocomplete="username"], input[type="email"]')).filter(isVisible);
@@ -214,5 +218,4 @@ if (isMainFrame && (location.protocol === 'https:' || location.protocol === 'htt
       setTimeout(captureCredentials, 10);
     }
   }, true);
-}
 }

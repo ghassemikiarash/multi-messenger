@@ -10,7 +10,10 @@
     <button class="brand" id="btnBrand" title="Open URL in all profiles">MM</button>
     <div id="navList" class="nav-list"></div>
     <div class="side-footer">
-      <button class="icon-btn" id="btnReorder" title="Reorder profiles">&#8645;</button>
+      <button class="icon-btn eth-gas-btn" id="btnEthGas" title="Ethereum Gas Fee (Click to refresh)">
+        <span class="gas-ico">&#9981;</span>
+        <span class="gas-val" id="ethGasVal">--</span>
+      </button>
       <button class="icon-btn" id="btnAdd" title="Add account or folder">+</button>
       <button class="icon-btn" id="btnLock" title="Lock">&#128274;</button>
       <button class="icon-btn" id="btnSettings" title="Settings">&#9881;</button>
@@ -26,6 +29,7 @@
       <button class="nav-btn" id="btnBookmark" title="Bookmark (Ctrl+D)">&#9734;</button>
       <button class="nav-btn vpn-btn" id="btnProfileVpn" title="Toggle Profile VPN / Proxy">VPN: OFF</button>
       <button class="nav-btn activity-btn hidden" id="btnWalletActivity" title="Wallet Activity">&#9889;</button>
+      <button class="nav-btn" id="btnCookies" title="Site Cookies">&#127850;</button>
       <button class="nav-btn" id="btnPasswords" title="Saved Passwords">&#128273;</button>
       <button class="nav-btn wallet-icon" id="btnWalletProfile" title="Profile Wallet">&#128176;</button>
     </div>

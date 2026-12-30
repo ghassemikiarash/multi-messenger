@@ -136,7 +136,7 @@ const BROWSER_PRESETS = [
 ];
 
 // Only Chromium-family 156 presets are picked for random generation so HTTP/2 + TLS + V8 match 100%
-const RANDOM_BROWSER_PRESETS = BROWSER_PRESETS.filter((p) => p.major === '156' && p.engine !== 'Firefox');
+const RANDOM_BROWSER_PRESETS = BROWSER_PRESETS.filter((p) => p.major === '156' && p.platform === 'Win32' && p.engine !== 'Firefox');
 
 const WEBGL_PROFILES = [
   {
@@ -348,15 +348,15 @@ function getClientHintsMeta(fp) {
   const chPlatformVersion = isMac ? '14.5.0' : (isLinux ? '6.8.0' : '15.0.0');
   const arch = isMac ? 'arm' : ((fp.hardware && fp.hardware.architecture && fp.hardware.architecture !== 'N/A') ? fp.hardware.architecture : 'x86');
 
-  const brands = [
-    { brand: 'Chromium', version: major },
-    { brand: 'Not_A Brand', version: '24' },
-  ];
-  const fullVersionList = [
-    { brand: 'Chromium', version: fullVer },
-    { brand: 'Not_A Brand', version: '24.0.0.0' },
-  ];
-  if (edgMatch || fp.browser.engine === 'Edge') {
+  const brands = fp.preset === 'chrome-156-win'
+    ? [{ brand: 'Not:A-Brand', version: '8' }, { brand: 'Chromium', version: major }]
+    : [{ brand: 'Chromium', version: major }, { brand: 'Not_A Brand', version: '24' }];
+  const fullVersionList = fp.preset === 'chrome-156-win'
+    ? [{ brand: 'Not:A-Brand', version: '8.0.0.0' }, { brand: 'Chromium', version: fullVer }]
+    : [{ brand: 'Chromium', version: fullVer }, { brand: 'Not_A Brand', version: '24.0.0.0' }];
+  if (fp.preset === 'chrome-156-win') {
+    // Keep native Chromium brands so HTTP Sec-CH-UA matches navigator.userAgentData 100%
+  } else if (edgMatch || fp.browser.engine === 'Edge') {
     const eMajor = (edgMatch && edgMatch[1]) || major;
     brands.unshift({ brand: 'Microsoft Edge', version: eMajor });
     fullVersionList.unshift({ brand: 'Microsoft Edge', version: fullVer });
@@ -487,8 +487,11 @@ function buildFingerprintInjectionScript(fp, geo) {
   const cfg = JSON.stringify({ fp: fpEnabled ? fp : null, fpEnabled, chMeta, langList, primaryLang, tz, lat, lon });
 
   return `(function(){
-    if (window.__mmFpInstalled) return;
-    window.__mmFpInstalled = true;
+    const INSTALLED_SYM = Symbol.for('mm.fp.i');
+    const WIN_SYM = Symbol.for('mm.fp.w');
+    if (window[INSTALLED_SYM]) return;
+    try { Object.defineProperty(window, INSTALLED_SYM, { value: true, enumerable: false, configurable: false }); } catch { return; }
+
     const { fp: FP, fpEnabled: FP_ON, chMeta: CH, langList: LANGS, primaryLang: LANG, tz: TZ, lat: LAT, lon: LON } = ${cfg};
 
     function hashStr(s) {
@@ -502,10 +505,17 @@ function buildFingerprintInjectionScript(fp, geo) {
     }
 
     const _href = String((typeof location !== 'undefined' && location.href) || '').toLowerCase();
-    const IS_CAPTCHA_FRAME = _href.includes('challenges.cloudflare.com') || _href.includes('google.com/recaptcha') || _href.includes('gstatic.com/recaptcha') || _href.includes('recaptcha.net/');
+    const IS_CAPTCHA_FRAME =
+      _href.includes('challenges.cloudflare.com') ||
+      _href.includes('arkoselabs.com') ||
+      _href.includes('funcaptcha.com') ||
+      _href.includes('google.com/recaptcha') ||
+      _href.includes('gstatic.com/recaptcha') ||
+      _href.includes('recaptcha.net/');
     if (!FP_ON && IS_CAPTCHA_FRAME) return;
 
-    const NEEDS_PATCH = !!(FP_ON || TZ || LANG || LANGS || (LAT !== null && LON !== null));
+    const isNativeWinPreset = !!(FP_ON && FP && FP.preset === 'chrome-156-win');
+    const NEEDS_PATCH = !!((FP_ON && !isNativeWinPreset) || TZ || LANG || LANGS || (LAT !== null && LON !== null));
     const nativeStrMap = new WeakMap();
     function patchFnToString(win) {
       if (!NEEDS_PATCH || !win || !win.Function || !win.Function.prototype) return;
@@ -539,8 +549,8 @@ function buildFingerprintInjectionScript(fp, geo) {
     }
 
     const applyToWindow = (win) => {
-      if (!win || win.__mmFpWinPatched) return;
-      win.__mmFpWinPatched = true;
+      if (!win || win[WIN_SYM]) return;
+      try { Object.defineProperty(win, WIN_SYM, { value: true, enumerable: false, configurable: false }); } catch { return; }
       patchFnToString(win);
 
     // 0. Timezone & Geolocation (replaces CDP Emulation overrides so no debugger is attached)
@@ -578,6 +588,31 @@ function buildFingerprintInjectionScript(fp, geo) {
               const t = this.getTime();
               return isNaN(t) ? NaN : getOffsetMin(t);
             }, 'getTimezoneOffset');
+            const formatTzStr = function(date, mode) {
+              const t = date.getTime();
+              if (isNaN(t)) return 'Invalid Date';
+              const offMin = getOffsetMin(t);
+              const sign = offMin <= 0 ? '+' : '-';
+              const abs = Math.abs(offMin);
+              const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+              const mm = String(abs % 60).padStart(2, '0');
+              const map = {};
+              new OrigDTF('en-US', {
+                timeZone: TZ,
+                weekday: 'short', month: 'short', day: '2-digit', year: 'numeric',
+                hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+                timeZoneName: 'long',
+              }).formatToParts(t).forEach(function(p) { map[p.type] = p.value; });
+              const h24 = map.hour === '24' ? '00' : map.hour;
+              const dPart = map.weekday + ' ' + map.month + ' ' + map.day + ' ' + map.year;
+              const tPart = h24 + ':' + map.minute + ':' + map.second + ' GMT' + sign + hh + mm + ' (' + (map.timeZoneName || TZ) + ')';
+              if (mode === 'date') return dPart;
+              if (mode === 'time') return tPart;
+              return dPart + ' ' + tPart;
+            };
+            win.Date.prototype.toString = markNative(function() { return formatTzStr(this, 'full'); }, 'toString');
+            win.Date.prototype.toDateString = markNative(function() { return formatTzStr(this, 'date'); }, 'toDateString');
+            win.Date.prototype.toTimeString = markNative(function() { return formatTzStr(this, 'time'); }, 'toTimeString');
             const origToLocaleStr = win.Date.prototype.toLocaleString;
             const origToLocaleDateStr = win.Date.prototype.toLocaleDateString;
             const origToLocaleTimeStr = win.Date.prototype.toLocaleTimeString;
@@ -689,15 +724,21 @@ function buildFingerprintInjectionScript(fp, geo) {
           defGetter(navProto, 'userAgentData', () => undefined);
         } else {
           defGetter(navProto, 'vendor', () => 'Google Inc.');
-          const isNativeWin156 = !!(FP.browser && FP.browser.id === 'chrome-156-win' && win.navigator && win.navigator.userAgentData);
+          const isNativeWin156 = !!(FP.preset === 'chrome-156-win' && win.navigator && win.navigator.userAgentData);
           if (CH && !isNativeWin156) {
-            const uaDataObj = {
-              brands: CH.brands,
-              mobile: false,
-              platform: CH.platform,
-              toJSON: markNative(function() { return { brands: CH.brands, mobile: false, platform: CH.platform }; }, 'toJSON'),
-              getHighEntropyValues: markNative(async function(hints) {
-                const out = { brands: CH.brands, mobile: false, platform: CH.platform };
+            const uaDataProto = win.NavigatorUAData && win.NavigatorUAData.prototype;
+            const uaDataObj = uaDataProto ? Object.create(uaDataProto) : {};
+            const frozenBrands = Object.freeze(CH.brands.map((b) => Object.freeze({ brand: b.brand, version: b.version })));
+            defGetter(uaDataObj, 'brands', () => frozenBrands);
+            defGetter(uaDataObj, 'mobile', () => false);
+            defGetter(uaDataObj, 'platform', () => CH.platform);
+            Object.defineProperty(uaDataObj, 'toJSON', {
+              value: markNative(function() { return { brands: frozenBrands, mobile: false, platform: CH.platform }; }, 'toJSON'),
+              configurable: true,
+            });
+            Object.defineProperty(uaDataObj, 'getHighEntropyValues', {
+              value: markNative(function(hints) {
+                const out = { brands: frozenBrands, mobile: false, platform: CH.platform };
                 if (Array.isArray(hints)) {
                   if (hints.includes('architecture')) out.architecture = CH.architecture;
                   if (hints.includes('bitness')) out.bitness = CH.bitness;
@@ -707,9 +748,10 @@ function buildFingerprintInjectionScript(fp, geo) {
                   if (hints.includes('fullVersionList')) out.fullVersionList = CH.fullVersionList;
                   if (hints.includes('wow64')) out.wow64 = false;
                 }
-                return out;
+                return Promise.resolve(out);
               }, 'getHighEntropyValues'),
-            };
+              configurable: true,
+            });
             defGetter(navProto, 'userAgentData', () => uaDataObj);
           }
         }
@@ -731,36 +773,7 @@ function buildFingerprintInjectionScript(fp, geo) {
 
     if (!FP_ON || !FP) return;
 
-    // 2. Screen & Window Size (never let outerWidth < innerWidth or screen < outer)
-    try {
-      const scr = FP.screen || {};
-      const scrProto = win.Screen.prototype;
-      const minOuterW = win.innerWidth || 0;
-      const minOuterH = win.innerHeight ? (win.innerHeight + 85) : 0;
-      const outW = Math.max(scr.windowWidth || 0, minOuterW);
-      const outH = Math.max(scr.windowHeight || 0, minOuterH);
-      const scrW = Math.max(scr.width || 0, outW);
-      const scrH = Math.max(scr.height || 0, outH);
-      const availW = Math.max(scr.availWidth || 0, outW);
-      const availH = Math.max(scr.availHeight || 0, outH);
-      if (scrW > 0) defGetter(scrProto, 'width', () => scrW);
-      if (scrH > 0) defGetter(scrProto, 'height', () => scrH);
-      if (availW > 0) defGetter(scrProto, 'availWidth', () => availW);
-      if (availH > 0) defGetter(scrProto, 'availHeight', () => availH);
-      if (scr.colorDepth > 0) defGetter(scrProto, 'colorDepth', () => scr.colorDepth);
-      if (scr.pixelDepth > 0) defGetter(scrProto, 'pixelDepth', () => scr.pixelDepth);
-      defGetter(scrProto, 'availTop', () => scr.availTop || 0);
-      defGetter(scrProto, 'availLeft', () => scr.availLeft || 0);
-      defGetter(scrProto, 'top', () => scr.top || 0);
-      defGetter(scrProto, 'left', () => scr.left || 0);
-      defGetter(win, 'screenX', () => scr.left || 0);
-      defGetter(win, 'screenLeft', () => scr.left || 0);
-      defGetter(win, 'screenY', () => scr.top || 0);
-      defGetter(win, 'screenTop', () => scr.top || 0);
-      if (outW > 0) defGetter(win, 'outerWidth', () => outW);
-      if (outH > 0) defGetter(win, 'outerHeight', () => outH);
-      defGetter(win, 'devicePixelRatio', () => 1);
-    } catch {}
+    // 2. Screen & Window Size (keep native so CSS matchMedia & outerHeight match BrowserWindow)
 
     // 3. Canvas (toDataURL, toBlob, getImageData - Edge-Only deterministic so solid-color & repeat-draw checks pass)
     try {
@@ -842,11 +855,10 @@ function buildFingerprintInjectionScript(fp, geo) {
       }
     } catch {}
 
-    // 4. WebGL (vendor, renderer, extensions)
-    try {
+    // 4. WebGL (skip on chrome-156-win native engine match so GPU shader output matches renderer 100%)
+    if (!isNativeWinPreset) try {
       const glVendor = FP.webgl && FP.webgl.vendor;
       const glRenderer = FP.webgl && FP.webgl.renderer;
-      const glExtTarget = (FP.webgl && FP.webgl.extensions) || 0;
       const patchWebGL = (Proto) => {
         if (!Proto) return;
         const origGetParam = Proto.getParameter;
@@ -855,21 +867,12 @@ function buildFingerprintInjectionScript(fp, geo) {
           if (param === 0x9246 && glRenderer) return glRenderer;
           return origGetParam.apply(this, arguments);
         }, 'getParameter');
-        if (glExtTarget > 0) {
-          const origGetExt = Proto.getSupportedExtensions;
-          Proto.getSupportedExtensions = markNative(function() {
-            const exts = origGetExt.apply(this, arguments);
-            if (!Array.isArray(exts)) return exts;
-            if (exts.length > glExtTarget) return exts.slice(0, glExtTarget);
-            return exts;
-          }, 'getSupportedExtensions');
-        }
       };
       if (typeof win.WebGLRenderingContext !== 'undefined') patchWebGL(win.WebGLRenderingContext.prototype);
       if (typeof win.WebGL2RenderingContext !== 'undefined') patchWebGL(win.WebGL2RenderingContext.prototype);
     } catch {}
 
-    // 5. Audio (startRendering / getChannelData)
+    // 5. Audio (startRendering / getChannelData / copyFromChannel)
     try {
       const aSeed = hashStr((FP.audio && FP.audio.startRendering) || 'audio');
       const aOffset = ((aSeed % 997) + 1) * 1e-7;
@@ -890,6 +893,13 @@ function buildFingerprintInjectionScript(fp, geo) {
           } catch {}
           return ch;
         }, 'getChannelData');
+        const origCopyFromChannel = abProto.copyFromChannel;
+        if (origCopyFromChannel) {
+          abProto.copyFromChannel = markNative(function(dest, chNum) {
+            try { abProto.getChannelData.call(this, chNum); } catch {}
+            return origCopyFromChannel.apply(this, arguments);
+          }, 'copyFromChannel');
+        }
       }
     } catch {}
 
@@ -1006,17 +1016,6 @@ function buildFingerprintInjectionScript(fp, geo) {
         }, 'check');
       }
 
-      const origMeasureText = c2dProto && c2dProto.measureText;
-      if (c2dProto && origMeasureText) {
-        c2dProto.measureText = markNative(function(text) {
-          const tm = origMeasureText.apply(this, arguments);
-          if (!text || typeof tm.width !== 'number') return tm;
-          try {
-            Object.defineProperty(tm, 'width', { value: tm.width + fDelta, enumerable: true, configurable: true });
-          } catch {}
-          return tm;
-        }, 'measureText');
-      }
     } catch {}
 
     // 7. Math seed (kept native so trigonometric identities like cos(0)===1 and sin^2+cos^2===1 never break anti-bot checks)
@@ -1026,6 +1025,23 @@ function buildFingerprintInjectionScript(fp, geo) {
       if (FP.scripts && FP.scripts.webrtc === 'disabled') {
         ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection'].forEach((k) => {
           try { Object.defineProperty(win, k, { value: undefined, configurable: true }); } catch {}
+        });
+      }
+    } catch {}
+
+    // 9. Patch same-origin / about:blank iframes so toString & navigator stay consistent
+    try {
+      const iframeProto = win.HTMLIFrameElement && win.HTMLIFrameElement.prototype;
+      const cwDesc = iframeProto && Object.getOwnPropertyDescriptor(iframeProto, 'contentWindow');
+      if (cwDesc && cwDesc.get) {
+        Object.defineProperty(iframeProto, 'contentWindow', {
+          get: markNative(function() {
+            const cw = cwDesc.get.call(this);
+            try { if (cw && cw.location && cw.location.origin === win.location.origin && cw.Function) applyToWindow(cw); } catch {}
+            return cw;
+          }, 'get contentWindow'),
+          enumerable: true,
+          configurable: true,
         });
       }
     } catch {}

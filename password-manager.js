@@ -116,7 +116,6 @@ function createPasswordManager(userDataPath) {
       cache[instanceId] = data;
       return data;
     } catch {
-      cache[instanceId] = empty;
       return empty;
     }
   }
@@ -197,11 +196,17 @@ function createPasswordManager(userDataPath) {
     const newKey = deriveKey(nextPw, newSalt);
     const newVerifier = computeVerifier(newKey);
     const nextMeta = { ...meta, hasPassword: true, salt: newSalt, verifier: newVerifier };
+    for (const id of ids) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(filePath(id) + '.tmp', encryptWithKey(JSON.stringify(snapshot[id]), newKey), 'utf-8');
+    }
     saveMeta(nextMeta);
+    for (const id of ids) {
+      fs.renameSync(filePath(id) + '.tmp', filePath(id));
+    }
     if (derivedKey) { try { derivedKey.fill(0); } catch {} }
     derivedKey = newKey;
     clearCache();
-    for (const id of ids) save(id, snapshot[id]);
     return { ok: true, status: getStatus() };
   }
 
@@ -218,11 +223,17 @@ function createPasswordManager(userDataPath) {
     for (const id of ids) snapshot[id] = load(id);
 
     const nextMeta = { hasPassword: false, salt: '', verifier: '', autoFill: meta.autoFill };
+    for (const id of ids) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(filePath(id) + '.tmp', safeStorage.encryptString(JSON.stringify(snapshot[id])));
+    }
     saveMeta(nextMeta);
+    for (const id of ids) {
+      fs.renameSync(filePath(id) + '.tmp', filePath(id));
+    }
     if (derivedKey) { try { derivedKey.fill(0); } catch {} }
     derivedKey = null;
     clearCache();
-    for (const id of ids) save(id, snapshot[id]);
     return { ok: true, status: getStatus() };
   }
 

@@ -1,7 +1,8 @@
-const { app, BrowserWindow, BrowserView, ipcMain, Menu, clipboard, shell, session } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, Menu, clipboard, shell, session, dialog, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { spawn } = require('child_process');
 const net = require('net');
 const attachNativeMenus = require('./native-menus');
@@ -278,6 +279,7 @@ async function applyProxyToInstanceInner(inst) {
     vpnRuntimeStatus[inst.instanceId] = 'connecting';
     vpnRuntimeError[inst.instanceId] = '';
     sendUi();
+    await preLockKillSwitch(ses, inst.instanceId, p);
 
     const handleTunnelFailure = async (errMsg) => {
       if (p.killSwitch !== false) {
@@ -542,7 +544,7 @@ function startVpnWatchdog() {
         healthy = !!(entry && entry.proc && !entry.proc.killed && entry.proc.exitCode === null);
       } else if (p.protocol === 'openvpn') {
         const entry = vpnProcs.get(inst.instanceId);
-        healthy = !!(entry && entry.proc && !entry.proc.killed);
+        healthy = !!(entry && entry.proc && !entry.proc.killed && entry.proc.exitCode === null);
       } else if (p.protocol === 'ikev2') {
         healthy = await vpn.isIkev2Connected(inst.instanceId);
       }
@@ -615,7 +617,7 @@ async function initAdblock() {
       read: fs.promises.readFile,
       write: fs.promises.writeFile,
     });
-    const isCaptchaOrAuthUrl = (u) => /:\/\/([^/]*\.)?(challenges\.cloudflare\.com|recaptcha\.net|arkoselabs\.com|funcaptcha\.com|hcaptcha\.com|x\.com|twitter\.com|twimg\.com)\b|google\.com\/recaptcha|gstatic\.com\/recaptcha|\/cdn-cgi\/challenge-platform\//i.test(String(u || ''));
+    const isCaptchaOrAuthUrl = (u) => /:\/\/([^/]*\.)?(challenges\.cloudflare\.com|recaptcha\.net|arkoselabs\.com|funcaptcha\.com|hcaptcha\.com|x\.com|twitter\.com|twimg\.com|accounts\.google\.com|appleid\.apple\.com)\b|google\.com\/recaptcha|gstatic\.com\/recaptcha|\/cdn-cgi\/challenge-platform\//i.test(String(u || ''));
     const origBeforeReq = blocker.onBeforeRequest.bind(blocker);
     blocker.onBeforeRequest = (details, callback) => {
       if (isCaptchaOrAuthUrl(details.url) || isCaptchaOrAuthUrl(details.referrer)) return callback({});
@@ -684,27 +686,37 @@ function applyPrivacyHeaders(partition, ses) {
       }
       const inst = state && state.instances ? state.instances.find((i) => i.instanceId === instanceId) : null;
       const fp = inst && inst.fingerprint && inst.fingerprint.enabled ? inst.fingerprint : null;
+      Object.keys(details.requestHeaders).forEach((k) => {
+        if (/^sec-ch-ua/i.test(k) || k.toLowerCase() === 'user-agent') {
+          delete details.requestHeaders[k];
+        }
+      });
       if (fp && fp.browser && fp.browser.headersUa) {
         details.requestHeaders['User-Agent'] = fp.browser.headersUa;
         const chMeta = fpMgr.getClientHintsMeta(fp);
-        if (!chMeta) {
-          Object.keys(details.requestHeaders).forEach((k) => {
-            if (/^sec-ch-ua/i.test(k)) delete details.requestHeaders[k];
-          });
-        } else {
+        if (chMeta) {
           details.requestHeaders['Sec-CH-UA'] = chMeta.secChUa;
           details.requestHeaders['Sec-CH-UA-Platform'] = chMeta.secChUaPlatform;
           details.requestHeaders['Sec-CH-UA-Mobile'] = chMeta.secChUaMobile;
         }
       } else {
         details.requestHeaders['User-Agent'] = CHROME_UA;
-        details.requestHeaders['Sec-CH-UA'] = '"Not/A)Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"';
+        details.requestHeaders['Sec-CH-UA'] = '"Not:A-Brand";v="8", "Chromium";v="156"';
         details.requestHeaders['Sec-CH-UA-Platform'] = '"Windows"';
         details.requestHeaders['Sec-CH-UA-Mobile'] = '?0';
       }
       const geo = vpnGeoByInstance[instanceId];
-      if (inst && inst.proxy && inst.proxy.enabled && inst.proxy.autoMatchIp !== false && geo && geo.acceptLanguage) {
-        details.requestHeaders['Accept-Language'] = geo.acceptLanguage;
+      if (inst && inst.proxy && inst.proxy.enabled && inst.proxy.autoMatchIp !== false) {
+        const customLoc = inst.proxy.customLocale && String(inst.proxy.customLocale).trim();
+        const acceptLang = customLoc
+          ? `${customLoc},${customLoc.split('-')[0]};q=0.9,en-US;q=0.7,en;q=0.6`
+          : (geo && geo.acceptLanguage);
+        if (acceptLang) {
+          Object.keys(details.requestHeaders).forEach((k) => {
+            if (k.toLowerCase() === 'accept-language') delete details.requestHeaders[k];
+          });
+          details.requestHeaders['Accept-Language'] = acceptLang;
+        }
       }
       callback({ requestHeaders: details.requestHeaders });
     });
@@ -1076,9 +1088,8 @@ function createViewForTab(instance, tab) {
   applyPermissionHandlers(partition, wc.session);
   attachBlockerToPartition(partition, view);
   applySpoofToWebContents(instance.instanceId, wc);
-  if (instance.proxy && instance.proxy.enabled && !applyingProxyLocks.has(instance.instanceId) && !vpnProcs.has(instance.instanceId) && vpnRuntimeStatus[instance.instanceId] !== 'connected') {
-    applyProxyToInstance(instance);
-  }
+  const needsVpnConnect = !!(instance.proxy && instance.proxy.enabled && !applyingProxyLocks.has(instance.instanceId) && !vpnProcs.has(instance.instanceId) && vpnRuntimeStatus[instance.instanceId] !== 'connected');
+  const vpnPromise = needsVpnConnect ? applyProxyToInstance(instance) : applyingProxyLocks.get(instance.instanceId);
 
   const onNav = () => {
     try {
@@ -1114,13 +1125,21 @@ function createViewForTab(instance, tab) {
       { label: 'Forward', enabled: wc.canGoForward(), click: () => wc.goForward() },
       { label: 'Reload', click: () => wc.reload() },
       { type: 'separator' },
+      { role: 'cut', enabled: !!(params.isEditable && params.editFlags.canCut) },
       { role: 'copy', enabled: !!(params.selectionText && params.editFlags.canCopy) },
       { role: 'paste', enabled: params.editFlags.canPaste },
+      { role: 'selectAll', enabled: !!(params.editFlags && params.editFlags.canSelectAll) },
       { label: 'Copy Link', visible: !!params.linkURL, click: () => clipboard.writeText(params.linkURL) },
       { label: 'Copy URL', click: () => clipboard.writeText(wc.getURL()) },
     ]).popup({ window: mainWindow });
   });
-  if (isSafeHttpUrl(tab.url)) wc.loadURL(tab.url);
+  if (instance.proxy && instance.proxy.enabled && vpnRuntimeStatus[instance.instanceId] !== 'connected' && vpnPromise) {
+    Promise.resolve(vpnPromise).finally(() => {
+      if (!wc.isDestroyed() && isSafeHttpUrl(tab.url)) wc.loadURL(tab.url);
+    });
+  } else if (isSafeHttpUrl(tab.url)) {
+    wc.loadURL(tab.url);
+  }
   views[key] = view;
   return view;
 }
@@ -1194,6 +1213,18 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+  mainWindow.webContents.on('context-menu', (_e, params) => {
+    const canEdit = params.isEditable;
+    const hasSel = !!(params.selectionText && params.selectionText.trim());
+    if (!canEdit && !hasSel) return;
+    Menu.buildFromTemplate([
+      ...(canEdit ? [{ role: 'cut', enabled: !!(params.editFlags && params.editFlags.canCut) }] : []),
+      { role: 'copy', enabled: !!(params.editFlags && params.editFlags.canCopy) || hasSel },
+      ...(canEdit ? [{ role: 'paste', enabled: !!(params.editFlags && params.editFlags.canPaste) }] : []),
+      { type: 'separator' },
+      { role: 'selectAll', enabled: !!(params.editFlags && params.editFlags.canSelectAll) },
+    ]).popup({ window: mainWindow });
   });
   mainWindow.setMenuBarVisibility(false);
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -1716,6 +1747,10 @@ function setupIpc() {
     await applyProxyToInstance(inst);
     saveStateSoon();
     sendUi();
+    const activeView = views[tabKey(inst.instanceId, inst.activeTabId)];
+    if (activeView && !activeView.webContents.isDestroyed()) {
+      try { activeView.webContents.reload(); } catch {}
+    }
     return { ok: true, enabled: inst.proxy.enabled, status: vpnRuntimeStatus[instanceId] || 'off' };
   });
   ipcMain.handle('toggle-profile-fingerprint', async (_e, instanceId) => {
@@ -1770,6 +1805,24 @@ function setupIpc() {
     saveStateSoon();
     sendUi();
     return { ok: true, count, enabled: target };
+  });
+  ipcMain.handle('set-all-muted', async (e, muted) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const target = !!muted;
+    let count = 0;
+    for (const inst of state.instances) {
+      for (const tab of inst.tabs || []) {
+        tab.muted = target;
+        const v = views[tabKey(inst.instanceId, tab.id)];
+        if (v && !v.webContents.isDestroyed()) {
+          try { v.webContents.setAudioMuted(target); } catch {}
+        }
+        count++;
+      }
+    }
+    saveStateSoon();
+    sendUi();
+    return { ok: true, count, muted: target };
   });
   ipcMain.handle('test-profile-proxy', async (_e, instanceId) => {
     const inst = state.instances.find((i) => i.instanceId === instanceId);
@@ -2156,6 +2209,295 @@ function setupIpc() {
     const mgr = getPwMgr();
     mgr.deleteCredential(instanceId, origin, username);
     return { status: mgr.getStatus(), list: mgr.listAll(instanceId) };
+  });
+
+  // ---- Per-profile Site Cookies Manager ----
+  const listCookiesByDomain = async (instanceId) => {
+    const ses = session.fromPartition('persist:' + instanceId);
+    const all = await ses.cookies.get({});
+    const counts = new Map();
+    for (const c of all) {
+      const dom = String(c.domain || '').replace(/^\./, '').toLowerCase() || 'unknown';
+      counts.set(dom, (counts.get(dom) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+  };
+  ipcMain.handle('cookies-list', async (e, instanceId) => {
+    if (!isMainWindowSender(e) || !instanceId) return [];
+    try { return await listCookiesByDomain(instanceId); } catch { return []; }
+  });
+  ipcMain.handle('cookies-delete-domain', async (e, { instanceId, domain }) => {
+    if (!isMainWindowSender(e) || !instanceId || !domain) return [];
+    try {
+      const target = String(domain).replace(/^\./, '').toLowerCase();
+      const ses = session.fromPartition('persist:' + instanceId);
+      const all = await ses.cookies.get({});
+      for (const c of all) {
+        const d = String(c.domain || '').replace(/^\./, '').toLowerCase();
+        if (d === target || d.endsWith('.' + target)) {
+          const url = (c.secure ? 'https://' : 'http://') + d + (c.path || '/');
+          await ses.cookies.remove(url, c.name).catch(() => {});
+        }
+      }
+      return await listCookiesByDomain(instanceId);
+    } catch { return []; }
+  });
+  ipcMain.handle('cookies-clear-all', async (e, instanceId) => {
+    if (!isMainWindowSender(e) || !instanceId) return [];
+    try {
+      const ses = session.fromPartition('persist:' + instanceId);
+      await ses.clearStorageData({ storages: ['cookies'] });
+      return [];
+    } catch { return []; }
+  });
+
+  ipcMain.handle('get-eth-gas', async (e) => {
+    if (!isMainWindowSender(e)) return { ok: false };
+    const rpcs = [
+      'https://ethereum-rpc.publicnode.com',
+      'https://eth.llamarpc.com',
+      'https://cloudflare-eth.com',
+      'https://rpc.ankr.com/eth',
+    ];
+    for (const url of rpcs) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_gasPrice', params: [] }),
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!res.ok) continue;
+        const j = await res.json();
+        if (j && j.result) {
+          const wei = BigInt(j.result);
+          const gwei = Number(wei) / 1e9;
+          if (Number.isFinite(gwei) && gwei >= 0) {
+            return { ok: true, gwei };
+          }
+        }
+      } catch {}
+    }
+    return { ok: false };
+  });
+
+  // ---- Hidden Full Encrypted Backup & Restore (.mmbackup) ----
+  const SKIP_PART_DIRS = new Set(['cache', 'code cache', 'gpucache', 'dawngraphitecache', 'dawnwebgpucache', 'grshadercache', 'shadercache', 'cachestorage']);
+  const collectPartitionFiles = (baseDir, relBase = '') => {
+    const out = [];
+    let items = [];
+    try { items = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return out; }
+    for (const it of items) {
+      const nameLower = it.name.toLowerCase();
+      if (it.isDirectory()) {
+        if (SKIP_PART_DIRS.has(nameLower)) continue;
+        const subRel = relBase ? (relBase + '/' + it.name) : it.name;
+        out.push(...collectPartitionFiles(path.join(baseDir, it.name), subRel));
+      } else if (it.isFile()) {
+        if (nameLower === 'lock' || nameLower.startsWith('singleton') || nameLower.endsWith('.tmp')) continue;
+        try {
+          const buf = fs.readFileSync(path.join(baseDir, it.name));
+          const relPath = relBase ? (relBase + '/' + it.name) : it.name;
+          out.push({ relPath, data: buf.toString('base64') });
+        } catch {}
+      }
+    }
+    return out;
+  };
+
+  ipcMain.handle('backup-export', async (e, password) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const pw = String(password || '');
+    if (pw.length < 4) return { ok: false, error: 'Backup password must be at least 4 characters' };
+    const mgr = getPwMgr();
+    if (mgr.isLocked()) {
+      return { ok: false, error: 'Please unlock your Password Vault (key icon) first so saved site passwords can be included.' };
+    }
+    const dlg = await dialog.showSaveDialog(mainWindow, {
+      title: 'Save Encrypted Full Backup',
+      defaultPath: 'multi-messenger-backup-' + new Date().toISOString().slice(0, 10) + '.mmbackup',
+      filters: [{ name: 'Multi Messenger Backup', extensions: ['mmbackup'] }],
+    });
+    if (dlg.canceled || !dlg.filePath) return { ok: false, canceled: true };
+
+    try {
+      saveStateNow();
+      const instances = state.instances || [];
+      for (const inst of instances) {
+        try { await session.fromPartition('persist:' + inst.instanceId).flushStorageData(); } catch {}
+      }
+
+      const wallets = {};
+      const passwords = {};
+      const partitions = {};
+
+      for (const inst of instances) {
+        const id = inst.instanceId;
+        // Wallet
+        const wDir = path.join(userDataPath, 'wallets', id);
+        const wObj = {};
+        try { wObj.settings = JSON.parse(fs.readFileSync(path.join(wDir, 'wallet-settings.json'), 'utf-8')); } catch {}
+        try { wObj.activity = JSON.parse(fs.readFileSync(path.join(wDir, 'wallet-activity.json'), 'utf-8')); } catch {}
+        try {
+          const kp = path.join(wDir, 'wallet-key.enc');
+          if (fs.existsSync(kp) && safeStorage.isEncryptionAvailable()) {
+            wObj.privateKey = safeStorage.decryptString(fs.readFileSync(kp));
+          }
+        } catch {}
+        if (Object.keys(wObj).length) wallets[id] = wObj;
+
+        // Passwords (portable plaintext inside encrypted backup)
+        const entries = mgr.listAll(id);
+        if (entries.length) passwords[id] = { entries };
+
+        // Chromium Partition (cookies, localStorage, indexedDB, prefs)
+        const pDir = path.join(userDataPath, 'Partitions', id);
+        if (fs.existsSync(pDir)) {
+          partitions[id] = collectPartitionFiles(pDir);
+        }
+      }
+
+      let lockObj = null;
+      try { lockObj = JSON.parse(fs.readFileSync(lockPath, 'utf-8')); } catch {}
+
+      const payload = {
+        version: 1,
+        createdAt: Date.now(),
+        appVersion: app.getVersion(),
+        state,
+        lock: lockObj,
+        wallets,
+        passwords,
+        partitions,
+      };
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf-8'));
+      const salt = crypto.randomBytes(16);
+      const iv = crypto.randomBytes(12);
+      const key = crypto.scryptSync(pw, salt, 32, { N: 16384, r: 8, p: 1 });
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const enc = Buffer.concat([cipher.update(gz), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      try { key.fill(0); } catch {}
+
+      const envelope = {
+        magic: 'MMBAK1',
+        salt: salt.toString('hex'),
+        iv: iv.toString('hex'),
+        tag: tag.toString('hex'),
+        data: enc.toString('base64'),
+      };
+      fs.writeFileSync(dlg.filePath, JSON.stringify(envelope), 'utf-8');
+      return { ok: true, filePath: dlg.filePath, profileCount: instances.length };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || 'Backup export failed' };
+    }
+  });
+
+  ipcMain.handle('backup-import-pick', async (e) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const dlg = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select Encrypted Backup',
+      filters: [{ name: 'Multi Messenger Backup', extensions: ['mmbackup'] }],
+      properties: ['openFile'],
+    });
+    if (dlg.canceled || !dlg.filePaths || !dlg.filePaths[0]) return { ok: false, canceled: true };
+    try {
+      const raw = JSON.parse(fs.readFileSync(dlg.filePaths[0], 'utf-8'));
+      if (!raw || raw.magic !== 'MMBAK1' || !raw.salt || !raw.iv || !raw.tag || !raw.data) {
+        return { ok: false, error: 'Invalid backup file format' };
+      }
+      return { ok: true, filePath: dlg.filePaths[0] };
+    } catch {
+      return { ok: false, error: 'Could not read backup file' };
+    }
+  });
+
+  ipcMain.handle('backup-import-apply', async (e, { filePath, password }) => {
+    if (!isMainWindowSender(e)) return { ok: false, error: 'Unauthorized' };
+    const pw = String(password || '');
+    if (!pw || !filePath) return { ok: false, error: 'Password and backup file are required' };
+    let payload;
+    try {
+      const env = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      if (!env || env.magic !== 'MMBAK1') return { ok: false, error: 'Invalid backup file' };
+      const key = crypto.scryptSync(pw, Buffer.from(env.salt, 'hex'), 32, { N: 16384, r: 8, p: 1 });
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'hex'));
+      decipher.setAuthTag(Buffer.from(env.tag, 'hex'));
+      const gz = Buffer.concat([decipher.update(Buffer.from(env.data, 'base64')), decipher.final()]);
+      try { key.fill(0); } catch {}
+      payload = JSON.parse(zlib.gunzipSync(gz).toString('utf-8'));
+      if (!payload || !payload.state || !Array.isArray(payload.state.instances)) {
+        return { ok: false, error: 'Corrupted backup payload' };
+      }
+    } catch {
+      return { ok: false, error: 'Incorrect backup password or corrupted file' };
+    }
+
+    try {
+      stopAllVpnTunnels();
+      hideActiveView();
+      for (const k of Object.keys(views)) {
+        try { if (!views[k].webContents.isDestroyed()) views[k].webContents.destroy(); } catch {}
+        delete views[k];
+      }
+      walletManager.clear();
+
+      // Restore state.json & lock.json
+      fs.writeFileSync(statePath, JSON.stringify(payload.state, null, 2), 'utf-8');
+      if (payload.lock) {
+        fs.writeFileSync(lockPath, JSON.stringify(payload.lock, null, 2), 'utf-8');
+      }
+
+      // Restore Wallets
+      const wallets = payload.wallets || {};
+      for (const [id, wObj] of Object.entries(wallets)) {
+        const wDir = path.join(userDataPath, 'wallets', id);
+        fs.mkdirSync(wDir, { recursive: true });
+        if (wObj.settings) fs.writeFileSync(path.join(wDir, 'wallet-settings.json'), JSON.stringify(wObj.settings, null, 2));
+        if (wObj.activity) fs.writeFileSync(path.join(wDir, 'wallet-activity.json'), JSON.stringify(wObj.activity));
+        if (wObj.privateKey && safeStorage.isEncryptionAvailable()) {
+          fs.writeFileSync(path.join(wDir, 'wallet-key.enc'), safeStorage.encryptString(wObj.privateKey));
+        }
+      }
+
+      // Restore Passwords
+      const pwDir = path.join(userDataPath, 'passwords');
+      fs.mkdirSync(pwDir, { recursive: true });
+      const metaPath = path.join(pwDir, 'vault-meta.json');
+      fs.writeFileSync(metaPath, JSON.stringify({ hasPassword: false, salt: '', verifier: '', autoFill: true }, null, 2));
+      const passwords = payload.passwords || {};
+      for (const [id, pObj] of Object.entries(passwords)) {
+        if (pObj && Array.isArray(pObj.entries) && safeStorage.isEncryptionAvailable()) {
+          const safeId = String(id).replace(/[^a-zA-Z0-9_-]/g, '');
+          const enc = safeStorage.encryptString(JSON.stringify({ entries: pObj.entries, neverOrigins: [] }));
+          fs.writeFileSync(path.join(pwDir, safeId + '.enc'), enc);
+        }
+      }
+
+      // Restore Partitions (Cookies, LocalStorage, IndexedDB)
+      const partitions = payload.partitions || {};
+      for (const [id, files] of Object.entries(partitions)) {
+        if (!Array.isArray(files)) continue;
+        const pRoot = path.join(userDataPath, 'Partitions', id);
+        for (const f of files) {
+          if (!f || !f.relPath || typeof f.data !== 'string') continue;
+          const dest = path.resolve(pRoot, f.relPath);
+          if (!dest.startsWith(path.resolve(pRoot))) continue; // prevent path traversal
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          try { fs.writeFileSync(dest, Buffer.from(f.data, 'base64')); } catch {}
+        }
+      }
+
+      setTimeout(() => {
+        app.relaunch();
+        app.exit(0);
+      }, 350);
+      return { ok: true, profileCount: payload.state.instances.length };
+    } catch (err) {
+      return { ok: false, error: (err && err.message) || 'Restore failed' };
+    }
   });
 }
 

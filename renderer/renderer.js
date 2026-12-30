@@ -2,7 +2,6 @@ const $ = (id) => document.getElementById(id);
 let ui = { instances: [], folders: [], order: [], catalog: [], version: '', activeId: null, settings: {}, lockEnabled: false };
 let selectedAppId = null;
 let activeWalletConfirmId = null;
-let reorderMode = false;
 
 function esc(str) {
   return String(str == null ? '' : str)
@@ -37,13 +36,16 @@ function closeModal() {
 }
 if ($('modal')) $('modal').onclick = (e) => { if (e.target.id === 'modal') closeModal(); };
 
-function openDrawer(title, html) {
+let drawerKind = null;
+function openDrawer(title, html, kind) {
   hideView();
+  drawerKind = kind || null;
   $('drawerTitle').textContent = title;
   $('drawerBody').innerHTML = html;
   $('drawer').classList.remove('hidden');
 }
 function closeDrawer() {
+  drawerKind = null;
   $('drawer').classList.add('hidden');
   showView();
 }
@@ -123,24 +125,6 @@ function renderSidebar() {
     };
     bindDrag(btn, { type: 'item', id: inst.instanceId });
     wrap.appendChild(btn);
-
-    if (reorderMode) {
-      const ctrl = document.createElement('div');
-      ctrl.className = 'reorder-controls';
-      const up = document.createElement('button');
-      up.className = 'reorder-mini';
-      up.textContent = '\u25B2';
-      up.title = 'Move Up';
-      up.onclick = (e) => { e.stopPropagation(); window.api.moveInstance(inst.instanceId, -1); };
-      const dn = document.createElement('button');
-      dn.className = 'reorder-mini';
-      dn.textContent = '\u25BC';
-      dn.title = 'Move Down';
-      dn.onclick = (e) => { e.stopPropagation(); window.api.moveInstance(inst.instanceId, 1); };
-      ctrl.appendChild(up);
-      ctrl.appendChild(dn);
-      wrap.appendChild(ctrl);
-    }
     list.appendChild(wrap);
   };
   (ui.folders || []).forEach((f) => {
@@ -161,18 +145,44 @@ function renderSidebar() {
   ordered.forEach((id) => { if (byId[id] && !inFolder.has(id)) addBtn(byId[id]); });
 }
 
-if ($('btnReorder')) {
-  $('btnReorder').onclick = () => {
-    reorderMode = !reorderMode;
-    $('btnReorder').classList.toggle('active-mode', reorderMode);
-    renderSidebar();
+async function refreshEthGas() {
+  const btn = $('btnEthGas');
+  const valEl = $('ethGasVal');
+  if (!btn || !valEl || !window.api || !window.api.getEthGas) return;
+  try {
+    const res = await window.api.getEthGas();
+    btn.classList.remove('gas-low', 'gas-mid', 'gas-high');
+    if (res && res.ok && typeof res.gwei === 'number') {
+      const g = res.gwei;
+      const txt = g < 10 ? g.toFixed(1) : String(Math.round(g));
+      valEl.textContent = txt;
+      btn.classList.add(g <= 15 ? 'gas-low' : (g <= 40 ? 'gas-mid' : 'gas-high'));
+      btn.title = 'ETH Gas: ' + (g < 1 ? g.toFixed(3) : g.toFixed(2)) + ' Gwei (Click to refresh)';
+    } else {
+      valEl.textContent = '--';
+      btn.title = 'ETH Gas: unavailable (Click to retry)';
+    }
+  } catch {
+    valEl.textContent = '--';
+  }
+}
+if ($('btnEthGas')) {
+  $('btnEthGas').onclick = () => {
+    if ($('ethGasVal')) $('ethGasVal').textContent = '...';
+    refreshEthGas();
   };
+  refreshEthGas();
+  setInterval(refreshEthGas, 15000);
 }
 
 function renderAddDrawer() {
+  if (!$('drawer').classList.contains('hidden') && drawerKind === 'add') {
+    closeDrawer();
+    return;
+  }
   selectedAppId = null;
   const apps = (ui.catalog || []).map((a) => '<div class="app-choice" data-id="' + esc(a.appId) + '" style="background:' + esc(a.color) + '">' + (typeof iconSvg === 'function' ? iconSvg(a.appId) : '') + esc(a.name) + '</div>').join('');
-  openDrawer('Add Account', '<div class="app-grid">' + apps + '</div><input id="newLabel" placeholder="Display name" /><input id="customUrl" placeholder="https://" dir="ltr" /><button class="primary" id="doAdd">Add</button><button class="ghost" id="doFolder" style="width:100%;margin-top:8px">New Folder</button>');
+  openDrawer('Add Account', '<div class="app-grid">' + apps + '</div><input id="newLabel" placeholder="Display name" /><input id="customUrl" placeholder="https://" dir="ltr" /><button class="primary" id="doAdd">Add</button><button class="ghost" id="doFolder" style="width:100%;margin-top:8px">New Folder</button>', 'add');
   document.querySelectorAll('.app-choice').forEach((el) => {
     el.onclick = () => {
       document.querySelectorAll('.app-choice').forEach((x) => x.classList.remove('selected'));
@@ -569,6 +579,77 @@ async function togglePasswordsPopup() {
   window.api.setRightPanel(340);
 }
 
+function renderCookiesPopupBody(inst, list, filterText) {
+  const popup = $('walletPopup');
+  const q = String(filterText || '').trim().toLowerCase();
+  const filtered = (list || []).filter((c) => !q || c.domain.toLowerCase().includes(q));
+  const rows = filtered.length ? filtered.map((c) =>
+    '<div class="wnet-card" style="padding:7px 8px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px">' +
+        '<div style="min-width:0;flex:1">' +
+          '<div style="font-size:11.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(c.domain) + '</div>' +
+          '<div class="muted" style="font-size:10.5px">' + esc(c.count) + ' cookie' + (c.count === 1 ? '' : 's') + '</div>' +
+        '</div>' +
+        '<button class="wnet-mini-btn danger ckDel" data-domain="' + esc(c.domain) + '" title="Delete site cookies">Delete</button>' +
+      '</div>' +
+    '</div>'
+  ).join('') : '<p class="muted" style="font-size:11.5px">No cookies stored for this profile.</p>';
+
+  popup.innerHTML =
+    '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">' +
+      '<h4 style="margin:0">Site Cookies</h4>' +
+      '<button id="ckCloseBtn" class="wnet-mini-btn" title="Close">\u2715</button>' +
+    '</div>' +
+    '<p class="muted" style="font-size:11px;margin-top:0;margin-bottom:6px">Profile: ' + esc(inst.label || '') + '</p>' +
+    '<div style="display:flex;gap:6px;margin-bottom:8px">' +
+      '<input id="ckSearch" placeholder="Search site domain..." value="' + esc(filterText || '') + '" style="flex:1;margin:0" />' +
+      '<button class="wnet-mini-btn danger" id="ckClearAll" style="padding:0 10px">Clear All</button>' +
+    '</div>' +
+    '<div id="ckList" style="max-height:330px;overflow:auto">' + rows + '</div>';
+
+  if ($('ckCloseBtn')) $('ckCloseBtn').onclick = () => closeWalletPopup();
+  if ($('ckSearch')) {
+    $('ckSearch').oninput = () => {
+      const val = $('ckSearch').value;
+      renderCookiesPopupBody(inst, list, val);
+      const s = $('ckSearch');
+      if (s) { s.focus(); s.setSelectionRange(val.length, val.length); }
+    };
+  }
+  if ($('ckClearAll')) {
+    $('ckClearAll').onclick = async () => {
+      if (!confirm('Clear all cookies for this profile?')) return;
+      const next = await window.api.cookiesClearAll(inst.instanceId);
+      renderCookiesPopupBody(inst, next, '');
+    };
+  }
+  popup.querySelectorAll('.ckDel').forEach((btn) => {
+    btn.onclick = async () => {
+      const dom = btn.dataset.domain;
+      const next = await window.api.cookiesDeleteDomain(inst.instanceId, dom);
+      renderCookiesPopupBody(inst, next, $('ckSearch') ? $('ckSearch').value : '');
+    };
+  });
+}
+
+async function toggleCookiesPopup() {
+  const popup = $('walletPopup');
+  if (!popup) return;
+  if (!popup.classList.contains('hidden') && popupMode === 'cookies') { closeWalletPopup(); return; }
+  popupMode = 'cookies';
+  const inst = activeInstance();
+  if (!inst) return;
+  if ($('activityPanel') && !$('activityPanel').classList.contains('hidden')) {
+    $('activityPanel').classList.add('hidden');
+  }
+  if (vpnPopupOpen) closeVpnPopup();
+  walletPopupInstanceId = inst.instanceId;
+  const list = await window.api.cookiesList(inst.instanceId);
+  renderCookiesPopupBody(inst, list, '');
+  popup.classList.remove('hidden');
+  window.api.setRightPanel(340);
+}
+
 let expandedGasChainId = null;
 let editingNetworkChainId = null;
 let showAddNetworkForm = false;
@@ -826,7 +907,7 @@ if ($('walletPopup')) {
 document.addEventListener('click', (e) => {
   const popup = $('walletPopup');
   if (popup && !popup.classList.contains('hidden')) {
-    if (!e.composedPath().includes(popup) && e.target.id !== 'btnWalletProfile' && e.target.id !== 'btnPasswords') closeWalletPopup();
+    if (!e.composedPath().includes(popup) && e.target.id !== 'btnWalletProfile' && e.target.id !== 'btnPasswords' && e.target.id !== 'btnCookies') closeWalletPopup();
   }
   const vp = $('vpnPopup');
   if (vp && !vp.classList.contains('hidden')) {
@@ -841,6 +922,31 @@ function closeVpnPopup() {
   vpnPopupOpen = false;
   if (!walletPopupInstanceId && !actOpen) window.api.setRightPanel(0);
 }
+function formatRawVpnConfig(p) {
+  if (!p) return '';
+  const proto = String(p.protocol || 'wireguard').toLowerCase();
+  if (proto === 'wireguard' && p.wireguard) {
+    const wg = p.wireguard;
+    const lines = [
+      '[Interface]',
+      'PrivateKey = ' + (wg.privateKey || ''),
+      'Address = ' + (wg.address || '10.0.0.2/32'),
+    ];
+    if (wg.dns) lines.push('DNS = ' + wg.dns);
+    lines.push('', '[Peer]', 'PublicKey = ' + (wg.publicKey || ''), 'AllowedIPs = ' + (wg.allowedIps || '0.0.0.0/0, ::/0'), 'Endpoint = ' + (wg.endpoint || ''));
+    if (wg.presharedKey) lines.push('PresharedKey = ' + wg.presharedKey);
+    return lines.join('\n');
+  }
+  if (proto === 'v2ray' && p.v2ray) return String(p.v2ray.config || '');
+  if (proto === 'openvpn' && p.openvpn) return String(p.openvpn.config || '');
+  if (proto === 'ikev2' && p.ikev2) return [p.ikev2.server, p.ikev2.username, p.ikev2.password].filter(Boolean).join(' | ');
+  if (p.host && p.port) {
+    const auth = p.username ? (p.username + ':' + (p.password || '') + '@') : '';
+    return proto + '://' + auth + p.host + ':' + p.port;
+  }
+  return '';
+}
+
 function renderVpnPopup() {
   const vp = $('vpnPopup');
   const inst = activeInstance();
@@ -915,6 +1021,7 @@ function renderVpnPopup() {
         : '<button class="vpn-popup-btn connect" id="vpToggleBtn">Turn VPN ON</button>'
     ) : '') +
     (p && isOn ? '<button class="vpn-popup-btn ghost" id="vpCheckBtn">Sync IP Fingerprint &amp; Test</button>' : '') +
+    (p ? '<button class="vpn-popup-btn ghost" id="vpCopyConfigBtn">Copy Raw VPN Config</button>' : '') +
     '<button class="vpn-popup-btn ghost" id="vpEditBtn">Edit VPN / Protocol Settings</button>' +
     fpCardHtml +
     (fp && fp.enabled
@@ -946,6 +1053,16 @@ function renderVpnPopup() {
       $('vpMsg').textContent = 'Failed: ' + ((res && res.error) || 'Connection error');
     }
   };
+  if ($('vpCopyConfigBtn')) $('vpCopyConfigBtn').onclick = async (e) => {
+    e.stopPropagation();
+    const raw = formatRawVpnConfig(p);
+    if (!raw) return;
+    try {
+      await navigator.clipboard.writeText(raw);
+      $('vpCopyConfigBtn').textContent = 'Copied!';
+      setTimeout(() => { if ($('vpCopyConfigBtn')) $('vpCopyConfigBtn').textContent = 'Copy Raw VPN Config'; }, 1200);
+    } catch {}
+  };
   if ($('vpEditBtn')) $('vpEditBtn').onclick = (e) => {
     e.stopPropagation();
     closeVpnPopup();
@@ -967,6 +1084,7 @@ function renderVpnPopup() {
 if ($('vpnPopup')) $('vpnPopup').onclick = (e) => e.stopPropagation();
 if ($('btnWalletProfile')) $('btnWalletProfile').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); toggleWalletPopup(); };
 if ($('btnPasswords')) $('btnPasswords').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); togglePasswordsPopup(); };
+if ($('btnCookies')) $('btnCookies').onclick = (e) => { e.stopPropagation(); closeVpnPopup(); toggleCookiesPopup(); };
 if ($('btnProfileVpn')) {
   $('btnProfileVpn').onclick = (e) => {
     e.stopPropagation();
@@ -1055,7 +1173,95 @@ if ($('btnLock')) $('btnLock').onclick = () => {
   if (ui.lockEnabled) window.api.lockNow();
   else renderSettings('lock');
 };
-if ($('btnSettings')) $('btnSettings').onclick = () => renderSettings('gen');
+function openBackupModal() {
+  let pickedFile = null;
+  openModal(
+    '<h3>Encrypted Full Backup &amp; Restore</h3>' +
+    '<p class="muted" style="font-size:11.5px;margin-top:0">Exports all profiles, VPN configs, fingerprints, wallets, saved passwords, and site cookies into a single AES-256-GCM encrypted file.</p>' +
+    '<div class="bcast-switch-row" style="flex-direction:column;align-items:stretch;gap:6px">' +
+      '<b style="font-size:12.5px">Export Backup</b>' +
+      '<input id="bkExpPass" type="password" placeholder="Backup Password (min 4 chars)" />' +
+      '<input id="bkExpPass2" type="password" placeholder="Confirm Backup Password" />' +
+      '<p id="bkExpErr" class="error" style="margin:0;font-size:11px"></p>' +
+      '<button class="primary" id="bkExportBtn">Create Encrypted Backup</button>' +
+    '</div>' +
+    '<div class="bcast-switch-row" style="flex-direction:column;align-items:stretch;gap:6px">' +
+      '<b style="font-size:12.5px">Import Backup</b>' +
+      '<button class="ghost" id="bkPickBtn">Select .mmbackup File</button>' +
+      '<div id="bkImpStep2" class="hidden">' +
+        '<p id="bkFileName" class="muted" style="font-size:11px;margin:2px 0 6px;word-break:break-all"></p>' +
+        '<input id="bkImpPass" type="password" placeholder="Enter Backup Password" />' +
+        '<p id="bkImpErr" class="error" style="margin:0 0 6px;font-size:11px"></p>' +
+        '<button class="primary" id="bkImportBtn">Restore &amp; Restart App</button>' +
+      '</div>' +
+    '</div>' +
+    '<div style="display:flex;justify-content:flex-end;margin-top:6px"><button class="ghost" id="bkCloseBtn">Close</button></div>'
+  );
+  $('bkCloseBtn').onclick = closeModal;
+  $('bkExportBtn').onclick = async () => {
+    const p1 = $('bkExpPass').value;
+    const p2 = $('bkExpPass2').value;
+    if (p1.length < 4) { $('bkExpErr').textContent = 'Password must be at least 4 characters'; return; }
+    if (p1 !== p2) { $('bkExpErr').textContent = 'Passwords do not match'; return; }
+    $('bkExpErr').textContent = '';
+    $('bkExportBtn').disabled = true;
+    $('bkExportBtn').textContent = 'Encrypting & Exporting...';
+    const res = await window.api.backupExport(p1);
+    $('bkExportBtn').disabled = false;
+    $('bkExportBtn').textContent = 'Create Encrypted Backup';
+    if (!res || res.canceled) return;
+    if (!res.ok) { $('bkExpErr').textContent = res.error || 'Export failed'; return; }
+    alert('Encrypted backup saved (' + res.profileCount + ' profiles). Keep your password safe!');
+  };
+  $('bkPickBtn').onclick = async () => {
+    const res = await window.api.backupImportPick();
+    if (!res || res.canceled) return;
+    if (!res.ok) { alert(res.error || 'Invalid backup file'); return; }
+    pickedFile = res.filePath;
+    $('bkFileName').textContent = pickedFile;
+    $('bkImpStep2').classList.remove('hidden');
+    $('bkImpPass').focus();
+  };
+  $('bkImportBtn').onclick = async () => {
+    if (!pickedFile) return;
+    const pw = $('bkImpPass').value;
+    if (!pw) { $('bkImpErr').textContent = 'Enter backup password'; return; }
+    $('bkImpErr').textContent = '';
+    $('bkImportBtn').disabled = true;
+    $('bkImportBtn').textContent = 'Decrypting & Restoring...';
+    const res = await window.api.backupImportApply(pickedFile, pw);
+    if (!res || !res.ok) {
+      $('bkImportBtn').disabled = false;
+      $('bkImportBtn').textContent = 'Restore & Restart App';
+      $('bkImpErr').textContent = (res && res.error) || 'Restore failed';
+    }
+  };
+}
+
+if ($('btnSettings')) {
+  let settingsHoldTimer = null;
+  let settingsHoldFired = false;
+  const clearHold = () => {
+    if (settingsHoldTimer) { clearTimeout(settingsHoldTimer); settingsHoldTimer = null; }
+  };
+  $('btnSettings').addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    settingsHoldFired = false;
+    clearHold();
+    settingsHoldTimer = setTimeout(() => {
+      settingsHoldTimer = null;
+      settingsHoldFired = true;
+      openBackupModal();
+    }, 7000);
+  });
+  $('btnSettings').addEventListener('pointerup', clearHold);
+  $('btnSettings').addEventListener('pointerleave', clearHold);
+  $('btnSettings').addEventListener('pointercancel', clearHold);
+  $('btnSettings').onclick = () => {
+    if (settingsHoldFired) { settingsHoldFired = false; return; }
+    renderSettings('gen');
+  };
+}
 
 if ($('unlockBtn')) $('unlockBtn').onclick = async () => {
   const r = await window.api.unlock($('unlockInput').value);
@@ -1098,6 +1304,9 @@ function openBroadcastUrlModal() {
   const count = list.length;
   const vpnOn = list.filter((i) => i.proxy && i.proxy.enabled).length;
   const fpOn = list.filter((i) => i.fingerprint && i.fingerprint.enabled).length;
+  const totalTabs = list.reduce((n, i) => n + ((i.tabs || []).length), 0);
+  const mutedTabs = list.reduce((n, i) => n + (i.tabs || []).filter((t) => t.muted).length, 0);
+  const allMuted = totalTabs > 0 && mutedTabs === totalTabs;
   openModal(
     '<h3>Open / Close URL in All Profiles</h3>' +
     '<p class="muted" style="font-size:12px;margin-bottom:10px">Paste a link or domain to open or close it simultaneously across all ' + count + ' profile' + (count === 1 ? '' : 's') + '.</p>' +
@@ -1105,9 +1314,28 @@ function openBroadcastUrlModal() {
     '<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0 8px;cursor:pointer">' +
       '<input id="bcastNewTab" type="checkbox" checked style="width:auto;margin:0" /> Open in a new tab on each profile' +
     '</label>' +
-    '<div style="display:flex;gap:8px;margin:6px 0 10px;flex-wrap:wrap">' +
-      '<button type="button" class="' + (vpnOn > 0 ? 'ghost danger' : 'ghost') + '" id="bcastToggleVpn" style="flex:1">' + (vpnOn > 0 ? ('Turn All VPN OFF (' + vpnOn + ')') : 'Turn All VPN ON') + '</button>' +
-      '<button type="button" class="' + (fpOn > 0 ? 'ghost danger' : 'ghost') + '" id="bcastToggleFp" style="flex:1">' + (fpOn > 0 ? ('Turn All Fingerprint OFF (' + fpOn + ')') : 'Turn All Fingerprint ON') + '</button>' +
+    '<div style="margin:6px 0 10px">' +
+      '<div class="bcast-switch-row">' +
+        '<div class="bcast-switch-info">' +
+          '<span class="bcast-switch-title">All Profiles VPN</span>' +
+          '<span class="bcast-switch-sub">' + vpnOn + ' of ' + count + ' active</span>' +
+        '</div>' +
+        '<label class="switch"><input type="checkbox" id="bcastToggleVpn" ' + (vpnOn > 0 ? 'checked' : '') + ' /><span class="slider"></span></label>' +
+      '</div>' +
+      '<div class="bcast-switch-row">' +
+        '<div class="bcast-switch-info">' +
+          '<span class="bcast-switch-title">All Profiles Fingerprint</span>' +
+          '<span class="bcast-switch-sub">' + fpOn + ' of ' + count + ' active</span>' +
+        '</div>' +
+        '<label class="switch"><input type="checkbox" id="bcastToggleFp" ' + (fpOn > 0 ? 'checked' : '') + ' /><span class="slider"></span></label>' +
+      '</div>' +
+      '<div class="bcast-switch-row">' +
+        '<div class="bcast-switch-info">' +
+          '<span class="bcast-switch-title">Mute All Profiles</span>' +
+          '<span class="bcast-switch-sub">' + mutedTabs + ' of ' + totalTabs + ' tabs muted</span>' +
+        '</div>' +
+        '<label class="switch"><input type="checkbox" id="bcastToggleMute" ' + (allMuted ? 'checked' : '') + ' /><span class="slider"></span></label>' +
+      '</div>' +
     '</div>' +
     '<p id="bcastErr" class="error"></p>' +
     '<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">' +
@@ -1122,6 +1350,7 @@ function openBroadcastUrlModal() {
     $('bcastCloseAll').disabled = b;
     $('bcastToggleVpn').disabled = b;
     $('bcastToggleFp').disabled = b;
+    $('bcastToggleMute').disabled = b;
   };
   const submitOpen = async () => {
     const val = inp.value.trim();
@@ -1141,22 +1370,31 @@ function openBroadcastUrlModal() {
     if (!res || !res.ok) { $('bcastErr').textContent = (res && res.error) || 'Failed to close URL'; return; }
     closeModal();
   };
-  $('bcastToggleVpn').onclick = async () => {
-    const nextOn = !(ui.instances || []).some((i) => i.proxy && i.proxy.enabled);
+  $('bcastToggleVpn').onchange = async () => {
+    const nextOn = $('bcastToggleVpn').checked;
     setBusy(true);
     const res = await window.api.setAllVpn(nextOn);
     setBusy(false);
-    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle VPN'; return; }
+    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle VPN'; $('bcastToggleVpn').checked = !nextOn; return; }
     (ui.instances || []).forEach((i) => { if (i.proxy) i.proxy.enabled = nextOn; });
     openBroadcastUrlModal();
   };
-  $('bcastToggleFp').onclick = async () => {
-    const nextOn = !(ui.instances || []).some((i) => i.fingerprint && i.fingerprint.enabled);
+  $('bcastToggleFp').onchange = async () => {
+    const nextOn = $('bcastToggleFp').checked;
     setBusy(true);
     const res = await window.api.setAllFingerprint(nextOn);
     setBusy(false);
-    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle Fingerprint'; return; }
+    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle Fingerprint'; $('bcastToggleFp').checked = !nextOn; return; }
     (ui.instances || []).forEach((i) => { if (i.fingerprint) i.fingerprint.enabled = nextOn; });
+    openBroadcastUrlModal();
+  };
+  $('bcastToggleMute').onchange = async () => {
+    const nextMuted = $('bcastToggleMute').checked;
+    setBusy(true);
+    const res = await window.api.setAllMuted(nextMuted);
+    setBusy(false);
+    if (!res || !res.ok) { $('bcastErr').textContent = 'Failed to toggle Mute'; $('bcastToggleMute').checked = !nextMuted; return; }
+    (ui.instances || []).forEach((i) => (i.tabs || []).forEach((t) => { t.muted = nextMuted; }));
     openBroadcastUrlModal();
   };
   $('bcastCancel').onclick = closeModal;
